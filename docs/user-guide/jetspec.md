@@ -142,13 +142,17 @@ configuration contract, causal mask construction, bounded forward KL and gradien
 against independent equations, explicit-mask and packed fail-closed paths,
 anchor/loss-mask exclusion, empty supervision and next-token label/teacher
 alignment. Native export, strict reload and the proposal consumer have focused CPU
-coverage, including causal visibility and anchor-feature isolation. GPU attention
-execution, convergence and serving throughput are not certified by those checks.
-Bounded SGLang decode was run on 16 held-out prompts (32 new tokens, greedy, two
-repeats): the 8-step checkpoint produced greedy-equal, repeat-stable output. The published `JetSpec/jetspec-qwen3-8b` checkpoint measured 2.723
-tokens/verification and 1.823x fixed-order median speedup in the same bounded setup; exporting
-that checkpoint through ASpec reproduced the same numbers, confirming tensor/layout
-compatibility. The 8-step checkpoint measured 1.032
+coverage, including causal visibility and anchor-feature isolation. The
+retained-teacher and tiled-KL paths add CPU retention/recompute parity checks and
+a GPU parity suite (`ASPEC_RUN_GPU_INTEGRATION=1`) covering partial vocabulary
+tiles, large logits, empty supervision, autocast and fail-closed inputs. GPU
+attention execution, convergence and serving throughput are not certified by
+those checks. Bounded SGLang decode was run on 16 held-out prompts (32 new tokens,
+greedy, two repeats): the 8-step checkpoint produced greedy-equal, repeat-stable
+output. The published `JetSpec/jetspec-qwen3-8b` checkpoint measured 2.723
+tokens/verification and 1.823x fixed-order median speedup in the same bounded setup;
+exporting that checkpoint through ASpec reproduced the same numbers, confirming
+tensor/layout compatibility. The 8-step checkpoint measured 1.032
 tokens/verification and 0.795x, so this is not a convergence or quality claim. See
 [bounded decode compatibility](../benchmarks/jetspec-decode.md).
 
@@ -223,6 +227,59 @@ The training wrapper always supplies explicit visibility. A direct
 `direct_cp_metadata`; per-layer lists must cover every Draft layer without `None`
 entries. Otherwise it fails closed instead of silently running bidirectional SDPA. The CPU dense-mask path also rejects packed `ctx_doc_ids`,
 because the dense helper cannot preserve document isolation.
+
+## Loss kernel and memory bounds
+
+The objective is unchanged; two execution choices keep the loss-side memory and
+elementwise work bounded:
+
+- **Teacher-logit retention.** When `active_rows * vocab * element_bytes` fits
+  the 4 GiB `TEACHER_LOGITS_BUDGET_BYTES` budget (1920 x 151936 at BF16 is about
+  0.58 GB, or 0.54 GiB), forward stores the BF16 teacher logits and backward skips the frozen
+  teacher projection. Longer selections recompute it. `should_retain_teacher_logits`
+  records the decision.
+- **Tiled forward-KL epilogue.** When the Draft/teacher logits are CUDA BF16 and
+  Triton is available, a Triton kernel streams each vocabulary tile once for
+  per-row statistics, merges them, and writes `(q - p) * T * grad` in backward;
+  it does not materialize FP32 `log_p`/`log_q` chunks. CPU, non-BF16, unavailable
+  Triton and whole-model compile keep the PyTorch `log_softmax`/`kl_div` path as
+  the numerical reference and fallback.
+
+Measured loss-only on one NVIDIA RTX 6000D (84 GB, sm_120; driver 580.126.20,
+torch 2.11.0+cu128, CUDA 12.8, Triton 3.6.0) with Qwen3-8B Draft shapes (5
+layers, H=4096, FFN=12288, GQA 32/8, V=151936, block 16, 128 anchors, ctx 4096,
+B=1, 1920 active rows, `kl_chunk_rows=256`, `T=1.0`), forward+backward over
+shared inputs and seeds with 5 warmup and 20 measured iterations:
+
+| Cell | Median | vs reference | Peak extra |
+| --- | ---: | ---: | ---: |
+| Reference chunked KL | 61.38 ms | 1.00x | 1.94 GB |
+| Retained teacher logits | 52.98 ms | -13.7% | 2.45 GB |
+| Tiled KL (recompute) | 36.56 ms | -40.4% | 1.40 GB |
+| Tiled KL + retained | 22.16 ms | -63.9% | 1.91 GB |
+| Elementwise-only diagnostic | 40.30 ms | -34.3% | 1.79 GB |
+
+Loss and gradient parity: the absolute loss difference is `3.9e-3` on a loss of
+`23610.9` (relative about `1.7e-7`), and the gradient-norm difference is zero.
+The same run measured the five-layer Draft forward+backward at `449.58 ms` and
+the Draft-logit GEMM at `37.19 ms`, so the KL cell is about `11.2%` of this
+loss-side total and the fused+retained path saves about `7.2%` of it. The Draft
+cell disables dynamo and uses eager flex attention in the benchmark; production
+compiles the attention, so that share is an upper bound while the KL cells are
+unaffected.
+
+These are synthetic loss-side measurements. They exclude Target inference,
+transport, orchestration, optimizer state, convergence, acceptance length and
+serving throughput. The tiled path requires CUDA BF16 and Triton; CPU, other
+dtypes, unavailable Triton and whole-model compile keep the PyTorch reference as
+the numerical fallback, and the tiled path is first-order only.
+
+`JetSpecModel.last_kl_path` records `reference`/`tiled` and
+`+retained`/`+recompute` for the most recent loss call. The retained and tiled
+paths are covered by `tests/cpu/test_jetspec.py` and
+`tests/test_jetspec_kl_kernel_gpu.py`; see the
+[loss benchmark](../../tools/performance/bench_jetspec_loss.py) for the
+loss-only attribution script.
 
 ## Minimal numerical use
 
