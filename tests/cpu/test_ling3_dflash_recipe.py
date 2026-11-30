@@ -26,21 +26,11 @@ CONFIG = ROOT / "aspec/config/dflash_ling3_tiny_draft_config.json"
 DSPARK_CONFIG = ROOT / "aspec/config/dspark_ling3_tiny_draft_config.json"
 
 SHARED_TARGET_BINDING = (
-    "hidden_size",
-    "intermediate_size",
-    "head_dim",
-    "num_attention_heads",
-    "num_key_value_heads",
     "vocab_size",
-    "rms_norm_eps",
-    "max_position_embeddings",
-    "rope_theta",
-    "num_target_layers",
     "target_hidden_size",
     "target_num_hidden_layers",
     "target_layer_ids",
     "mask_token_id",
-    "tie_word_embeddings",
 )
 
 
@@ -53,7 +43,9 @@ def test_ling_tiny_dflash_recipe_resolves_explicit_feature_contract():
     assert features["target_num_hidden_layers"] == 24
     assert features["aux_hidden_state_layers"] == [1, 6, 11, 16, 21]
     assert features["tensors"]["hidden_states"]["shape"] == ["sequence", 7680]
-    assert features["tensors"]["last_hidden_states"]["value_stage"] == "post_norm"
+    assert "last_hidden_states" not in features["tensors"]
+    assert features["consumer"]["target_distribution"] == "token_labels"
+    assert {"tensor": "logits", "reason": "not_required_by_objective"} in features["omissions"]
     objective = plan["workload"]["objective"]
     assert objective["family"] == "dflash"
     assert objective["num_target_layers"] == 5
@@ -96,3 +88,14 @@ def test_ling_tiny_dflash_config_matches_dspark_target_binding():
     dspark = json.loads(DSPARK_CONFIG.read_text())
     for key in SHARED_TARGET_BINDING:
         assert dflash[key] == dspark[key], key
+
+
+def test_ling_tiny_dflash_recipe_binds_ling_target_assets():
+    config = load_config(str(RECIPE))
+    assert config.model.embedding_key == "model.word_embeddings.weight"
+    assert config.model.lm_head_key == "lm_head.weight"
+    assert config.model.norm_key == "model.norm.weight"
+    assert config.model.draft_model_config.endswith("dflash_ling3_tiny_draft_config.json")
+    assert config.dataset.chat_template == "ling3"
+    assert config.training.dflash_num_target_layers == 5
+    assert config.inference.store_last_hidden_states is False

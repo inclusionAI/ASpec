@@ -62,7 +62,8 @@ training:
 
 inference:
   inference_engine_type: sgl
-  store_last_hidden_states: true
+  # CE-only DFlash training does not consume the Target final hidden state.
+  store_last_hidden_states: false
   # Native Ling runtime publishes GPU features through its forward-hook API.
   # Normal Target attention state is retained; optimized direct prefill is disabled.
   target_prefill_memory_optimized: false

@@ -1,0 +1,117 @@
+# Copyright 2026 Ant Group Co., Ltd.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+from types import SimpleNamespace
+
+import torch
+
+from aspec.data import dataset as dataset_module
+from aspec.data.template import TEMPLATE_REGISTRY
+
+TOOLS = [{"type": "function", "function": {"name": "lookup_city", "parameters": {}}}]
+MESSAGES = [
+    {"role": "user", "content": "weather"},
+    {"role": "assistant", "content": "sunny"},
+]
+
+
+class RecordingTokenizer:
+    """Character-level tokenizer that records the template arguments it receives."""
+
+    pad_token_id = 0
+    unk_token_id = 0
+    bos_token = ""
+
+    def __init__(self):
+        self.chat_calls = []
+
+    def render(self, messages, tools=None):
+        template = TEMPLATE_REGISTRY.get("ling3")
+        parts = []
+        if tools is not None:
+            parts.append("[TOOLS]" + json.dumps(tools, sort_keys=True))
+        for message in messages:
+            header = (
+                template.assistant_header
+                if message["role"] == "assistant"
+                else template.user_header
+            )
+            parts.append(header + message["content"] + template.end_of_turn_token)
+        return "".join(parts)
+
+    def apply_chat_template(self, messages, tokenize=False, **kwargs):
+        self.chat_calls.append({"messages": messages, **kwargs})
+        return self.render(messages, kwargs.get("tools"))
+
+    def __call__(self, text, **kwargs):
+        ids = [ord(char) for char in text][: kwargs.get("max_length", len(text))]
+        return SimpleNamespace(input_ids=torch.tensor([ids]))
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(char) for char in text]
+
+
+def _args(tmp_path, source, *, defer_tokenization):
+    return SimpleNamespace(
+        cache_dir=str(tmp_path / "cache"),
+        chat_template="ling3",
+        defer_tokenization=defer_tokenization,
+        last_turn_loss_only=False,
+        max_seq_length=256,
+        min_loss_tokens=1,
+        num_proc=1,
+        prompt_key="conversations",
+        renderer=None,
+        target_model_path="stub-model",
+        train_data_path=str(source),
+        train_with_decode=False,
+        dynamic_loss_mask=False,
+    )
+
+
+def _load(tmp_path, monkeypatch, row, *, defer_tokenization):
+    source = tmp_path / "rows.jsonl"
+    source.write_text(json.dumps(row) + "\n")
+    tokenizer = RecordingTokenizer()
+    monkeypatch.setattr(dataset_module, "load_tokenizer", lambda *_a, **_kw: tokenizer)
+    dataset_module._worker_state.clear()
+    prompts = dataset_module.load_conversation_dataset(
+        _args(tmp_path, source, defer_tokenization=defer_tokenization)
+    )
+    return tokenizer, prompts
+
+
+def test_tokenized_rows_forward_tools_to_the_chat_template(tmp_path, monkeypatch):
+    row = {"data_id": "row-1", "conversations": MESSAGES, "tools": TOOLS}
+    tokenizer, prompts = _load(tmp_path, monkeypatch, row, defer_tokenization=False)
+
+    assert tokenizer.chat_calls[-1]["tools"] == TOOLS
+    expected = tokenizer.render(MESSAGES, TOOLS)
+    assert prompts[0]["input_ids"][0].tolist() == [ord(char) for char in expected]
+
+
+def test_format_only_rows_forward_tools_to_the_chat_template(tmp_path, monkeypatch):
+    row = {"data_id": "row-1", "conversations": MESSAGES, "tools": TOOLS}
+    tokenizer, prompts = _load(tmp_path, monkeypatch, row, defer_tokenization=True)
+
+    assert tokenizer.chat_calls[-1]["tools"] == TOOLS
+    assert prompts[0]["formatted_prompt"] == tokenizer.render(MESSAGES, TOOLS)
+
+
+def test_rows_without_tools_do_not_send_a_tools_argument(tmp_path, monkeypatch):
+    row = {"data_id": "row-1", "conversations": MESSAGES}
+    tokenizer, _ = _load(tmp_path, monkeypatch, row, defer_tokenization=False)
+
+    assert "tools" not in tokenizer.chat_calls[-1]

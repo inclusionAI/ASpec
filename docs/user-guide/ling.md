@@ -84,6 +84,11 @@ Target path and the Ling embedding key explicitly. Qwen/Ling MoE export declares
 `dflash_moe_v1` loader requirement and the verified `moe_ep_size=1` boundary; it is not an
 expert-parallel serving promise. MLA + MoE requires `--format aspec` and strict native loading.
 Target hybrid KDA/MLA does not make every Draft structure or Target cache compatible.
+Speculative decode is a separate boundary: SGLang 0.5.21's `DFLASH` mode calls
+`set_dflash_layers_to_capture`, while the Ling Target exposes only
+`set_dspark_layers_to_capture`, so `aspec evaluate` stops during speculative engine
+initialization. Training and strict native reload are unaffected; decoding a Ling DFlash Draft needs a
+runtime that wires the Ling capture hook into the DFlash path.
 
 Short train/resume/export checks establish functionality. They do not establish convergence,
 acceptance or decode acceleration. See [support](../support.md) and [structure choices](structures.md).
