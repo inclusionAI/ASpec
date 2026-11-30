@@ -15,6 +15,7 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from aspec.data import dataset as dataset_module
@@ -63,6 +64,13 @@ class RecordingTokenizer:
         return [ord(char) for char in text]
 
 
+class RejectingTokenizer(RecordingTokenizer):
+    """A tokenizer whose chat template rejects the request."""
+
+    def apply_chat_template(self, messages, tokenize=False, **kwargs):
+        raise TypeError("chat template does not support tools")
+
+
 def _args(tmp_path, source, *, defer_tokenization):
     return SimpleNamespace(
         cache_dir=str(tmp_path / "cache"),
@@ -81,10 +89,10 @@ def _args(tmp_path, source, *, defer_tokenization):
     )
 
 
-def _load(tmp_path, monkeypatch, row, *, defer_tokenization):
+def _load(tmp_path, monkeypatch, row, *, defer_tokenization, tokenizer=None):
     source = tmp_path / "rows.jsonl"
     source.write_text(json.dumps(row) + "\n")
-    tokenizer = RecordingTokenizer()
+    tokenizer = tokenizer or RecordingTokenizer()
     monkeypatch.setattr(dataset_module, "load_tokenizer", lambda *_a, **_kw: tokenizer)
     dataset_module._worker_state.clear()
     prompts = dataset_module.load_conversation_dataset(
@@ -115,3 +123,33 @@ def test_rows_without_tools_do_not_send_a_tools_argument(tmp_path, monkeypatch):
     tokenizer, _ = _load(tmp_path, monkeypatch, row, defer_tokenization=False)
 
     assert "tools" not in tokenizer.chat_calls[-1]
+
+
+@pytest.mark.parametrize("defer_tokenization", [False, True])
+def test_tool_rows_fail_closed_when_the_template_rejects_tools(
+    tmp_path, monkeypatch, defer_tokenization
+):
+    row = {"data_id": "row-1", "conversations": MESSAGES, "tools": TOOLS}
+
+    with pytest.raises(ValueError, match="tool-bearing"):
+        _load(
+            tmp_path,
+            monkeypatch,
+            row,
+            defer_tokenization=defer_tokenization,
+            tokenizer=RejectingTokenizer(),
+        )
+
+
+def test_rows_without_tools_keep_the_fallback_and_report_the_cause(tmp_path, monkeypatch):
+    row = {"data_id": "row-1", "conversations": MESSAGES}
+
+    with pytest.warns(UserWarning, match="does not have a chat_template.*TypeError"):
+        _, prompts = _load(
+            tmp_path,
+            monkeypatch,
+            row,
+            defer_tokenization=False,
+            tokenizer=RejectingTokenizer(),
+        )
+    assert prompts[0]["input_ids"].numel() > 0

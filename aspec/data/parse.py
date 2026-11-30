@@ -208,8 +208,16 @@ class GeneralParser(Parser):
 
         try:
             return self._apply_chat_template(messages, **kwargs)
-        except (ValueError, TypeError):
-            warnings.warn("Tokenizer does not have a chat_template, using fallback rendering.")
+        except (ValueError, TypeError) as exc:
+            if kwargs.get("tools"):
+                raise ValueError(
+                    "Cannot render a tool-bearing conversation through the fallback "
+                    "chat-template path; the tool definitions would be dropped"
+                ) from exc
+            warnings.warn(
+                "Tokenizer does not have a chat_template "
+                f"({exc!r}), using fallback rendering."
+            )
             add_generation_prompt = kwargs.get("add_generation_prompt", False)
             parts = []
             bos_token = getattr(self.tokenizer, "bos_token", None)
