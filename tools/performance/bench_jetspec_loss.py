@@ -52,6 +52,10 @@ from aspec.models.ops.jetspec_kl import use_fused_jetspec_kl
 _CELLS = ("draft", "draft_logits", "teacher_gemm", "kl", "kl_retained",
           "kl_fused", "kl_fused_retained", "kl_epilogue")
 
+# A faster cell is only a speedup while it keeps the objective, so the run fails
+# when a cell's loss or gradient fingerprint moves away from the reference cell.
+_PARITY_TOL = 1e-3
+
 
 class _ElementwiseKL(Function):
     """Forward KL over precomputed logits: no teacher GEMM, no saved probs."""
@@ -359,10 +363,13 @@ def _kl_cell(inputs, args, retain, fused, cell):
     weight = inputs["lm_head"]
     teacher = inputs["teacher_hidden"]
     base = inputs["draft_logits"]
+    # The training step already holds the Draft logits, so the leaf lives
+    # outside the measured window instead of being cloned per iteration.
+    draft_logits = base.detach().clone().requires_grad_(True)
     active = torch.arange(inputs["active_rows"], device=base.device)
 
     def run():
-        draft_logits = base.clone().detach().requires_grad_(True)
+        draft_logits.grad = None
         kl = _ChunkedForwardKL.apply(
             draft_logits, teacher, weight, args.temperature, args.row_chunk,
             active, retain, fused,
@@ -370,7 +377,9 @@ def _kl_cell(inputs, args, retain, fused, cell):
         kl.sum().backward()
         return draft_logits.grad
 
-    timing, peak = _measure(run, args)
+    timing, peak = _measure(
+        run, args, clear=lambda: setattr(draft_logits, "grad", None)
+    )
     gradient = run()
     torch.cuda.synchronize()
     kl_value = float(
@@ -397,15 +406,18 @@ def _kl_epilogue_cell(inputs, args):
     base = inputs["draft_logits"]
     with torch.no_grad():
         target_logits = F.linear(teacher, weight)
+    draft_logits = base.detach().clone().requires_grad_(True)
 
     def run():
-        draft_logits = base.clone().detach().requires_grad_(True)
+        draft_logits.grad = None
         kl = _ElementwiseKL.apply(draft_logits, target_logits, args.temperature,
                                   args.row_chunk)
         kl.sum().backward()
         return draft_logits.grad
 
-    timing, peak = _measure(run, args)
+    timing, peak = _measure(
+        run, args, clear=lambda: setattr(draft_logits, "grad", None)
+    )
     gradient = run()
     torch.cuda.synchronize()
     with torch.no_grad():
@@ -491,6 +503,9 @@ def main():
         derived[f"{name}_loss_abs_delta"] = abs(
             reference["fingerprint"]["loss"] - result["fingerprint"]["loss"]
         )
+        derived[f"{name}_loss_rel_delta"] = derived[f"{name}_loss_abs_delta"] / max(
+            abs(reference["fingerprint"]["loss"]), 1e-12
+        )
         reference_grad = reference["fingerprint"]["grad_norm"]
         derived[f"{name}_grad_norm_rel_delta"] = abs(
             reference_grad - result["fingerprint"]["grad_norm"]
@@ -550,11 +565,23 @@ def main():
         "results": results,
         "derived": derived,
         "fused_supported": fused_supported,
+        "parity_tolerance": _PARITY_TOL,
     }
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     with open(args.out, "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
+    diverged = [
+        name for name in ("kl_retained", "kl_fused", "kl_fused_retained")
+        if derived.get(f"{name}_loss_rel_delta", 0.0) > _PARITY_TOL
+        or derived.get(f"{name}_grad_norm_rel_delta", 0.0) > _PARITY_TOL
+    ]
+    if diverged:
+        raise SystemExit(
+            f"loss/gradient fingerprints diverged from the reference cell for "
+            f"{diverged} beyond {_PARITY_TOL:g}; the timings in {args.out} do "
+            "not describe the same objective"
+        )
 
 
 if __name__ == "__main__":

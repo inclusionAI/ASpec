@@ -189,14 +189,17 @@ def _forward_from_logits(draft_logits, target_logits, temperature):
                         dtype=torch.float32)
     norms = torch.empty((rows, 4), device=draft_logits.device, dtype=torch.float32)
     loss = torch.empty((rows,), device=draft_logits.device, dtype=torch.float32)
-    _kl_stats[(rows, tiles)](
-        target_logits, draft_logits, stats, vocab, tiles, _BLOCK, temperature,
-        enable_fp_fusion=False,
-    )
-    _kl_merge[(rows,)](
-        stats, norms, loss, tiles, triton.next_power_of_2(tiles), temperature,
-        enable_fp_fusion=False,
-    )
+    # Triton resolves its stream from the current device, so the launches must
+    # run inside the tensors' device context on multi-GPU hosts.
+    with torch.cuda.device(draft_logits.device):
+        _kl_stats[(rows, tiles)](
+            target_logits, draft_logits, stats, vocab, tiles, _BLOCK, temperature,
+            enable_fp_fusion=False,
+        )
+        _kl_merge[(rows,)](
+            stats, norms, loss, tiles, triton.next_power_of_2(tiles), temperature,
+            enable_fp_fusion=False,
+        )
     return loss, norms
 
 
@@ -206,10 +209,11 @@ def _backward_from_logits(draft_logits, target_logits, norms, grad_loss,
         raise RuntimeError("tiled JetSpec KL requires Triton") from _TRITON_IMPORT_ERROR
     rows, vocab = draft_logits.shape
     dlogits = torch.empty_like(draft_logits)
-    _kl_backward[(rows, triton.cdiv(vocab, _BLOCK))](
-        target_logits, draft_logits, norms, grad_loss.contiguous(), dlogits,
-        vocab, _BLOCK, temperature, enable_fp_fusion=False,
-    )
+    with torch.cuda.device(draft_logits.device):
+        _kl_backward[(rows, triton.cdiv(vocab, _BLOCK))](
+            target_logits, draft_logits, norms, grad_loss.contiguous(), dlogits,
+            vocab, _BLOCK, temperature, enable_fp_fusion=False,
+        )
     return dlogits
 
 

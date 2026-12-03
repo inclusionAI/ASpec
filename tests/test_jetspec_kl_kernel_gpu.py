@@ -111,15 +111,16 @@ def test_tiled_kl_fails_closed():
         tiled_forward_kl_from_logits(draft, target, 0.0)
 
 
-def _projection_inputs(rows, active_rows, hidden, vocab, seed=0):
-    generator = torch.Generator(device="cuda").manual_seed(seed)
-    hidden_states = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16,
+def _projection_inputs(rows, active_rows, hidden, vocab, seed=0, device="cuda"):
+    device = torch.device(device)
+    generator = torch.Generator(device=device).manual_seed(seed)
+    hidden_states = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16,
                                 generator=generator)
-    weight = torch.randn(vocab, hidden, device="cuda", dtype=torch.bfloat16,
+    weight = torch.randn(vocab, hidden, device=device, dtype=torch.bfloat16,
                          generator=generator)
-    draft = torch.randn(rows, vocab, device="cuda", dtype=torch.bfloat16,
+    draft = torch.randn(rows, vocab, device=device, dtype=torch.bfloat16,
                         generator=generator)
-    active = torch.arange(active_rows, device="cuda")
+    active = torch.arange(active_rows, device=device)
     return hidden_states, weight, draft, active
 
 
@@ -150,6 +151,30 @@ def test_chunked_kl_paths_match_reference(retain, fused):
     _assert_gradient_close(actual_grad, reference_grad, "draft")
     assert torch.equal(actual_grad[active_rows:],
                        torch.zeros_like(actual_grad[active_rows:]))
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+@pytest.mark.parametrize("retain", [False, True])
+def test_noncurrent_device_context(retain):
+    rows, active_rows, hidden, vocab = 9, 7, 16, 4097
+    torch.cuda.set_device(0)
+    device = torch.device("cuda:1")
+    hidden_states, weight, base, active = _projection_inputs(
+        rows, active_rows, hidden, vocab, device=device
+    )
+    torch.cuda.set_device(0)
+    try:
+        loss, gradient = _chunked(
+            hidden_states, weight, base, active, retain=retain, fused=True
+        )
+        assert loss.device == device and gradient.device == device
+        reference_loss, reference_grad = _chunked(
+            hidden_states, weight, base, active, retain=False, fused=False
+        )
+        torch.testing.assert_close(loss, reference_loss, rtol=2e-3, atol=2e-3)
+        _assert_gradient_close(gradient, reference_grad, "noncurrent draft")
+    finally:
+        torch.cuda.set_device(0)
 
 
 def test_chunked_kl_empty_active_rows_are_neutral():

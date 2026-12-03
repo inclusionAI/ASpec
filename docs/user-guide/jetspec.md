@@ -145,7 +145,8 @@ alignment. Native export, strict reload and the proposal consumer have focused C
 coverage, including causal visibility and anchor-feature isolation. The
 retained-teacher and tiled-KL paths add CPU retention/recompute parity checks and
 a GPU parity suite (`ASPEC_RUN_GPU_INTEGRATION=1`) covering partial vocabulary
-tiles, large logits, empty supervision, autocast and fail-closed inputs. GPU
+tiles, large logits, empty supervision, autocast, fail-closed inputs and, on
+two-GPU hosts, a non-current device launch context. GPU
 attention execution, convergence and serving throughput are not certified by
 those checks. Bounded SGLang decode was run on 16 held-out prompts (32 new tokens,
 greedy, two repeats): the 8-step checkpoint produced greedy-equal, repeat-stable
@@ -236,8 +237,9 @@ elementwise work bounded:
 - **Teacher-logit retention.** When `active_rows * vocab * element_bytes` fits
   the 4 GiB `TEACHER_LOGITS_BUDGET_BYTES` budget (1920 x 151936 at BF16 is about
   0.58 GB, or 0.54 GiB), forward stores the BF16 teacher logits and backward skips the frozen
-  teacher projection. Longer selections recompute it. `should_retain_teacher_logits`
-  records the decision.
+  teacher projection. Longer selections recompute it, and so does any forward
+  that no backward can consume, such as held-out evaluation under `no_grad`.
+  `should_retain_teacher_logits` records the decision.
 - **Tiled forward-KL epilogue.** When the Draft/teacher logits are CUDA BF16 and
   Triton is available, a Triton kernel streams each vocabulary tile once for
   per-row statistics, merges them, and writes `(q - p) * T * grad` in backward;
@@ -245,28 +247,32 @@ elementwise work bounded:
   Triton and whole-model compile keep the PyTorch `log_softmax`/`kl_div` path as
   the numerical reference and fallback.
 
-Measured loss-only on one NVIDIA RTX 6000D (84 GB, sm_120; driver 580.126.20,
-torch 2.11.0+cu128, CUDA 12.8, Triton 3.6.0) with Qwen3-8B Draft shapes (5
+Measured loss-only on one NVIDIA L20 (46 GB, sm_89; CUDA 12.1, torch
+2.8.0.post2+cu121, Triton 3.4.0, Python 3.10.18) with Qwen3-8B Draft shapes (5
 layers, H=4096, FFN=12288, GQA 32/8, V=151936, block 16, 128 anchors, ctx 4096,
 B=1, 1920 active rows, `kl_chunk_rows=256`, `T=1.0`), forward+backward over
-shared inputs and seeds with 5 warmup and 20 measured iterations:
+shared inputs and seeds with 5 warmup and 20 measured iterations
+(`python tools/performance/bench_jetspec_loss.py --out jetspec_loss_bench.json`):
 
 | Cell | Median | vs reference | Peak extra |
 | --- | ---: | ---: | ---: |
-| Reference chunked KL | 61.38 ms | 1.00x | 1.94 GB |
-| Retained teacher logits | 52.98 ms | -13.7% | 2.45 GB |
-| Tiled KL (recompute) | 36.56 ms | -40.4% | 1.40 GB |
-| Tiled KL + retained | 22.16 ms | -63.9% | 1.91 GB |
-| Elementwise-only diagnostic | 40.30 ms | -34.3% | 1.79 GB |
+| Reference chunked KL | 121.56 ms | 1.00x | 1.36 GB |
+| Retained teacher logits | 102.00 ms | -16.1% | 1.87 GB |
+| Tiled KL (recompute) | 52.58 ms | -56.7% | 0.82 GB |
+| Tiled KL + retained | 33.35 ms | -72.6% | 1.32 GB |
+| Elementwise-only diagnostic | 75.38 ms | -38.0% | 1.21 GB |
 
-Loss and gradient parity: the absolute loss difference is `3.9e-3` on a loss of
-`23610.9` (relative about `1.7e-7`), and the gradient-norm difference is zero.
-The same run measured the five-layer Draft forward+backward at `449.58 ms` and
-the Draft-logit GEMM at `37.19 ms`, so the KL cell is about `11.2%` of this
-loss-side total and the fused+retained path saves about `7.2%` of it. The Draft
-cell disables dynamo and uses eager flex attention in the benchmark; production
-compiles the attention, so that share is an upper bound while the KL cells are
-unaffected.
+Peak extra counts what a cell allocates beyond the Draft logits and teacher
+features the training step already holds. Loss and gradient parity: the absolute
+loss difference is `3.9e-3` on a loss of `23686.4` (relative about `1.6e-7`), and
+the gradient-norm difference is zero. The same run measured the five-layer Draft
+forward+backward at `719.81 ms` and the Draft-logit GEMM at `50.61 ms`, so the KL
+cell is about `13.6%` of that loss-side total and the fused+retained path saves
+about `9.9%` of it. The Draft cell disables dynamo and uses eager flex attention
+in the benchmark; production compiles the attention, so that share is an upper
+bound while the KL cells are unaffected. The benchmark fails instead of
+reporting a speedup when a cell's loss or gradient fingerprint moves away from
+the reference cell.
 
 These are synthetic loss-side measurements. They exclude Target inference,
 transport, orchestration, optimizer state, convergence, acceptance length and

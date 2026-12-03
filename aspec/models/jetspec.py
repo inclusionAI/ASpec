@@ -266,8 +266,14 @@ class JetSpecModel(DFlashModel):
         # Retaining BF16 teacher logits within the budget skips the backward
         # teacher projection; the tiled epilogue replaces the FP32 softmax/KL.
         projected_dtype = _projection_dtype(flat_hidden)
-        retain_teacher = should_retain_teacher_logits(
-            active.numel(), vocabulary, projected_dtype
+        # Held-out evaluation runs this forward under no_grad, where a retained
+        # teacher buffer would never be read by a backward.
+        retain_teacher = (
+            torch.is_grad_enabled()
+            and draft_logits.requires_grad
+            and should_retain_teacher_logits(
+                active.numel(), vocabulary, projected_dtype
+            )
         )
         fused = use_fused_jetspec_kl(
             draft_logits, lm_head_weight, projected_dtype,

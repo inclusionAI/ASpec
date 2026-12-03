@@ -285,6 +285,14 @@ def test_cpu_selects_the_reference_kl_path():
     assert torch.isfinite(result[0])
 
 
+def test_no_grad_forward_recomputes_teacher_logits():
+    model = make_model()
+    with torch.no_grad():
+        result, _ = run_and_capture(model, make_inputs())
+    assert model.last_kl_path == "reference+recompute"
+    assert torch.isfinite(result[0])
+
+
 def test_target_projection_uses_bounded_token_chunks(monkeypatch):
     model = make_model(kl_chunk_rows=3)
     inputs = make_inputs(batch=2)
