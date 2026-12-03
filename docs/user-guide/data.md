@@ -16,9 +16,13 @@ thinking mode between generation, training and decode. Loss masks supervise inte
 short unusable rows are excluded and counted. DSpark block 7 needs at least 14 supervised tokens.
 
 A row may carry a top-level `tools` list. Training and the decode evaluator both forward it to the
-Target chat template, so a row's prompt is the same in both. Loss masks are derived by scanning the
-rendered text for the template's assistant header, so a row whose tool schema, user turn or tool
-response repeats that header is rejected rather than silently supervised on the wrong span.
+Target chat template, so a row's prompt is the same in both.
+
+Rows rendered through `dataset.chat_template` derive their loss mask by scanning the rendered text
+for the template's assistant header. A row whose tool schema, user turn, tool response or assistant
+content repeats that header is rejected rather than silently supervised on the wrong span, and this
+applies to rows without tools as well. Rows rendered through `dataset.renderer` derive a token-based
+mask from the renderer itself and are not rejected for this reason.
 
 Use disjoint train/eval data and preserve identity across resume. Evidence distinguishes raw, processed,
 admitted, skipped and DP-truncated counts. Epoch-scoped work count is not unique-document count.
