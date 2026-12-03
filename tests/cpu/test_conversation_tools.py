@@ -20,12 +20,14 @@ import torch
 
 from aspec.data import dataset as dataset_module
 from aspec.data.template import TEMPLATE_REGISTRY
+from aspec.data.utils import unpack_loss_mask
 
 TOOLS = [{"type": "function", "function": {"name": "lookup_city", "parameters": {}}}]
 MESSAGES = [
     {"role": "user", "content": "weather"},
     {"role": "assistant", "content": "sunny"},
 ]
+ASSISTANT_HEADER = TEMPLATE_REGISTRY.get("ling3").assistant_header
 
 
 class RecordingTokenizer:
@@ -153,3 +155,49 @@ def test_rows_without_tools_keep_the_fallback_and_report_the_cause(tmp_path, mon
             tokenizer=RejectingTokenizer(),
         )
     assert prompts[0]["input_ids"].numel() > 0
+
+
+def test_tool_schema_is_never_supervised(tmp_path, monkeypatch):
+    row = {"data_id": "row-1", "conversations": MESSAGES, "tools": TOOLS}
+    _, prompts = _load(tmp_path, monkeypatch, row, defer_tokenization=False)
+
+    mask = unpack_loss_mask(prompts[0]["packed_loss_mask"])
+    ids = prompts[0]["input_ids"][0]
+    supervised = "".join(chr(int(i)) for i, m in zip(ids, mask.tolist()) if m)
+    assert "[TOOLS]" not in supervised
+    assert "lookup_city" not in supervised
+    assert "sunny" in supervised
+
+
+@pytest.mark.parametrize("defer_tokenization", [False, True])
+def test_rows_repeating_the_assistant_header_in_tools_fail_closed(
+    tmp_path, monkeypatch, defer_tokenization
+):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup_city",
+                "description": f"answer with the {ASSISTANT_HEADER} marker",
+                "parameters": {},
+            },
+        }
+    ]
+    row = {"data_id": "row-1", "conversations": MESSAGES, "tools": tools}
+
+    with pytest.raises(ValueError, match="assistant header"):
+        _load(tmp_path, monkeypatch, row, defer_tokenization=defer_tokenization)
+
+
+@pytest.mark.parametrize("defer_tokenization", [False, True])
+def test_rows_repeating_the_assistant_header_in_a_user_turn_fail_closed(
+    tmp_path, monkeypatch, defer_tokenization
+):
+    messages = [
+        {"role": "user", "content": f"what does {ASSISTANT_HEADER} mean?"},
+        {"role": "assistant", "content": "sunny"},
+    ]
+    row = {"data_id": "row-1", "conversations": messages}
+
+    with pytest.raises(ValueError, match="assistant header"):
+        _load(tmp_path, monkeypatch, row, defer_tokenization=defer_tokenization)
