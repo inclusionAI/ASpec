@@ -19,10 +19,13 @@ A row may carry a top-level `tools` list. Training and the decode evaluator both
 Target chat template, so a row's prompt is the same in both.
 
 Rows rendered through `dataset.chat_template` derive their loss mask by scanning the rendered text
-for the template's assistant header. A row whose tool schema, user turn, tool response or assistant
-content repeats that header is rejected rather than silently supervised on the wrong span, and this
-applies to rows without tools as well. Rows rendered through `dataset.renderer` derive a token-based
-mask from the renderer itself and are not rejected for this reason.
+for the template's assistant header. The check is count-based: a row is rejected when the rendered
+text holds more occurrences of that header than its assistant turns can produce, which is what a
+tool schema, user turn, tool response or assistant content repeating the header causes, and it
+applies to rows without tools as well. A template whose registered header does not match what its
+tokenizer renders yields fewer occurrences than expected, so a repeated header can go undetected
+there. Rows rendered through `dataset.renderer` derive a token-based mask from the renderer itself
+and are not checked.
 
 Use disjoint train/eval data and preserve identity across resume. Evidence distinguishes raw, processed,
 admitted, skipped and DP-truncated counts. Epoch-scoped work count is not unique-document count.
