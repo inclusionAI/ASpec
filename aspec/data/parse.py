@@ -171,12 +171,16 @@ class GeneralParser(Parser):
         conversation = self.tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
         return conversation
 
-    def _expected_assistant_headers(self, messages, add_generation_prompt: bool) -> int:
+    def _expected_assistant_headers(
+        self, messages, add_generation_prompt: bool, fallback: bool
+    ) -> int:
         return sum(1 for msg in messages if msg.get("role") == "assistant") + int(
             add_generation_prompt
         )
 
-    def _reject_ambiguous_assistant_headers(self, text: str, messages, add_generation_prompt: bool):
+    def _reject_ambiguous_assistant_headers(
+        self, text: str, messages, add_generation_prompt: bool, fallback: bool
+    ):
         """Refuse text whose assistant headers cannot be told apart from message content.
 
         The loss mask is derived by scanning the rendered text for the assistant
@@ -187,7 +191,7 @@ class GeneralParser(Parser):
         header = self.chat_template.assistant_header
         if not header:
             return
-        expected = self._expected_assistant_headers(messages, add_generation_prompt)
+        expected = self._expected_assistant_headers(messages, add_generation_prompt, fallback)
         found = text.count(header)
         if found > expected:
             raise ValueError(
@@ -232,6 +236,7 @@ class GeneralParser(Parser):
                     break
             messages.append(sentence)
 
+        fallback = False
         try:
             text = self._apply_chat_template(messages, **kwargs)
         except (ValueError, TypeError) as exc:
@@ -266,9 +271,10 @@ class GeneralParser(Parser):
                 parts.append(assistant_header)
 
             text = "".join(parts)
+            fallback = True
 
         self._reject_ambiguous_assistant_headers(
-            text, messages, kwargs.get("add_generation_prompt", False)
+            text, messages, kwargs.get("add_generation_prompt", False), fallback
         )
         return text
 
@@ -390,10 +396,14 @@ class ThinkingParser(GeneralParser):
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
         super().__init__(tokenizer, chat_template)
 
-    def _expected_assistant_headers(self, messages, add_generation_prompt: bool) -> int:
-        # The history render always ends with a generation-prompt header, which
-        # stands in for the final assistant message's own header.
-        return sum(1 for msg in messages if msg.get("role") == "assistant")
+    def _expected_assistant_headers(
+        self, messages, add_generation_prompt: bool, fallback: bool
+    ) -> int:
+        # Native rendering drops the caller's flag and ends the history with a
+        # generation-prompt header that stands in for the final assistant turn.
+        # The fallback renders that turn's own header plus the caller's prompt.
+        count = sum(1 for msg in messages if msg.get("role") == "assistant")
+        return count + int(add_generation_prompt) if fallback else count
 
     def _apply_chat_template(self, messages, **kwargs) -> str:
         # ThinkingParser always generates prompt before appending last assistant content
