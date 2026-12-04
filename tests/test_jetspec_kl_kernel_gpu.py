@@ -63,9 +63,12 @@ def _assert_gradient_close(actual, expected, name):
              / expected.float().norm().clamp_min(1e-6))
     assert error < 1e-2, f"{name} relative norm error {error.item():.4f}"
     max_abs = (actual.float() - expected.float()).abs().max()
-    scale = expected.float().abs().max().clamp_min(1.0)
-    assert max_abs <= 1e-2 * scale, (
-        f"{name} max abs error {max_abs.item():.6f} exceeds 1% of scale "
+    # Scale by the largest expected element; a 1.0 floor made the tolerance
+    # larger than every element once the vocabulary was large. About two BF16
+    # ulps (2^-7 each) cover the kernel's single BF16 rounding of that element.
+    scale = expected.float().abs().max().clamp_min(1e-8)
+    assert max_abs <= 2e-2 * scale, (
+        f"{name} max abs error {max_abs.item():.6f} exceeds 2% of scale "
         f"{scale.item():.6f}"
     )
 
@@ -214,3 +217,89 @@ def test_use_fused_jetspec_kl_guards():
     assert not use_fused_jetspec_kl(draft.float(), weight, torch.float32, 1.0)
     assert not use_fused_jetspec_kl(draft.t(), weight, torch.bfloat16, 1.0)
     assert not use_fused_jetspec_kl(draft, weight, torch.bfloat16, 0.0)
+
+
+def test_chunked_kl_fused_guards_fail_closed():
+    hidden, weight, base, active = _projection_inputs(4, 3, 16, 127)
+    for draft in (base.float(), base.t(), base.cpu()):
+        with pytest.raises(ValueError):
+            _ChunkedForwardKL.apply(
+                draft, hidden, weight, 1.0, 2, active, False, True
+            )
+
+
+def _jetspec_model(**kwargs):
+    from aspec.models.draft.jetspec import JetSpecConfig, JetSpecDraftModel
+    from aspec.models.jetspec import JetSpecModel
+
+    config = JetSpecConfig(
+        hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+        num_attention_heads=1, num_key_value_heads=1, head_dim=16, vocab_size=4097,
+        num_target_layers=1, target_hidden_size=16, target_num_hidden_layers=4,
+        target_layer_ids=[1], mask_token_id=4096, max_position_embeddings=128,
+        block_size=5,
+    )
+    draft = JetSpecDraftModel(config).cuda().bfloat16()
+    draft.embed_tokens.requires_grad_(False)
+    return JetSpecModel(
+        draft, block_size=5, num_anchors=2, attention_backend="sdpa",
+        ce_loss_alpha=0.0, l1_loss_alpha=0.0, distillation_temperature=1.0,
+        kl_chunk_rows=4, **kwargs,
+    )
+
+
+def _model_inputs(length=12, batch=1, seed=31):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    ids = torch.arange(batch * length, device="cuda").reshape(batch, length)
+    return dict(
+        input_ids=ids,
+        hidden_states_list=torch.randn(batch, length, 16, device="cuda",
+                                       dtype=torch.bfloat16, generator=generator),
+        loss_mask=torch.ones_like(ids),
+        lm_head_weight=torch.randn(4097, 16, device="cuda", dtype=torch.bfloat16,
+                                   generator=generator),
+        last_hidden_states=torch.randn(batch, length, 16, device="cuda",
+                                       dtype=torch.bfloat16, generator=generator),
+        injected_anchors=torch.tensor([[3, 5]], device="cuda").expand(batch, -1),
+        injected_keep_mask=torch.ones(batch, 2, dtype=torch.bool, device="cuda"),
+    )
+
+
+def test_model_dispatch_reaches_the_tiled_paths(monkeypatch):
+    model = _jetspec_model()
+    result = model(**_model_inputs())
+    assert model.last_kl_path == "tiled+retained"
+    result[0].backward()
+    gradients = {name: parameter.grad for name, parameter
+                 in model.named_parameters() if parameter.grad is not None}
+
+    reference = _jetspec_model()
+    reference.load_state_dict(model.state_dict())
+    monkeypatch.setattr("aspec.models.jetspec.use_fused_jetspec_kl",
+                        lambda *args, **kwargs: False)
+    expected = reference(**_model_inputs())
+    assert reference.last_kl_path == "reference+retained"
+    expected[0].backward()
+    torch.testing.assert_close(result[0].detach(), expected[0].detach(),
+                               rtol=2e-3, atol=2e-3)
+    expected_gradients = {name: parameter.grad for name, parameter
+                          in reference.named_parameters()
+                          if parameter.grad is not None}
+    assert gradients.keys() == expected_gradients.keys()
+    for name, gradient in gradients.items():
+        _assert_gradient_close(gradient, expected_gradients[name], name)
+
+
+def test_model_dispatch_without_grad_recomputes():
+    model = _jetspec_model()
+    with torch.no_grad():
+        result = model(**_model_inputs())
+    assert model.last_kl_path == "tiled+recompute"
+    assert torch.isfinite(result[0])
+
+
+def test_model_dispatch_zero_budget_recomputes():
+    model = _jetspec_model(teacher_logits_budget_bytes=0)
+    result = model(**_model_inputs())
+    assert model.last_kl_path == "tiled+recompute"
+    assert torch.isfinite(result[0])

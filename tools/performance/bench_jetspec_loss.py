@@ -573,14 +573,16 @@ def main():
         handle.write(text + "\n")
     diverged = [
         name for name in ("kl_retained", "kl_fused", "kl_fused_retained")
-        if derived.get(f"{name}_loss_rel_delta", 0.0) > _PARITY_TOL
-        or derived.get(f"{name}_grad_norm_rel_delta", 0.0) > _PARITY_TOL
+        if name in by_cell and not (
+            derived.get(f"{name}_loss_rel_delta", math.inf) <= _PARITY_TOL
+            and derived.get(f"{name}_grad_norm_rel_delta", math.inf) <= _PARITY_TOL
+        )
     ]
     if diverged:
         raise SystemExit(
             f"loss/gradient fingerprints diverged from the reference cell for "
-            f"{diverged} beyond {_PARITY_TOL:g}; the timings in {args.out} do "
-            "not describe the same objective"
+            f"{diverged} beyond {_PARITY_TOL:g}, or the reference cell was not "
+            f"measured; the timings in {args.out} do not describe the same objective"
         )
 
 

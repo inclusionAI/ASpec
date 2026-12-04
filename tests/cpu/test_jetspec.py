@@ -36,7 +36,9 @@ def make_config(**overrides):
     return JetSpecConfig(**values)
 
 
-def make_model(*, temperature=1.0, loss_decay_gamma=0.0, kl_chunk_rows=256, seed=17, **config_overrides):
+def make_model(*, temperature=1.0, loss_decay_gamma=0.0, kl_chunk_rows=256, seed=17,
+               teacher_logits_budget_bytes=TEACHER_LOGITS_BUDGET_BYTES,
+               **config_overrides):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
         draft = JetSpecDraftModel(make_config(**config_overrides))
@@ -46,6 +48,7 @@ def make_model(*, temperature=1.0, loss_decay_gamma=0.0, kl_chunk_rows=256, seed
         attention_backend="sdpa", ce_loss_alpha=0.0, l1_loss_alpha=0.0,
         loss_decay_gamma=loss_decay_gamma,
         distillation_temperature=temperature, kl_chunk_rows=kl_chunk_rows,
+        teacher_logits_budget_bytes=teacher_logits_budget_bytes,
     )
 
 
@@ -291,6 +294,25 @@ def test_no_grad_forward_recomputes_teacher_logits():
         result, _ = run_and_capture(model, make_inputs())
     assert model.last_kl_path == "reference+recompute"
     assert torch.isfinite(result[0])
+
+
+def test_teacher_logits_budget_bounds_retention():
+    disabled = make_model(teacher_logits_budget_bytes=0)
+    assert disabled.last_kl_path is None
+    result, _ = run_and_capture(disabled, make_inputs())
+    assert disabled.last_kl_path == "reference+recompute"
+    assert torch.isfinite(result[0])
+
+    tiny = make_model(teacher_logits_budget_bytes=1)
+    run_and_capture(tiny, make_inputs())
+    assert tiny.last_kl_path == "reference+recompute"
+
+
+def test_teacher_logits_budget_rejects_invalid_values():
+    with pytest.raises(ValueError):
+        make_model(teacher_logits_budget_bytes=-1)
+    with pytest.raises(ValueError):
+        make_model(teacher_logits_budget_bytes=True)
 
 
 def test_target_projection_uses_bounded_token_chunks(monkeypatch):

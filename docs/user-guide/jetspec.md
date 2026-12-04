@@ -239,7 +239,10 @@ elementwise work bounded:
   0.58 GB, or 0.54 GiB), forward stores the BF16 teacher logits and backward skips the frozen
   teacher projection. Longer selections recompute it, and so does any forward
   that no backward can consume, such as held-out evaluation under `no_grad`.
-  `should_retain_teacher_logits` records the decision.
+  `should_retain_teacher_logits` records the decision. The budget is a memory
+  and speed knob: `jetspec_teacher_logits_budget_bytes` lowers it and `0`
+  disables retention, and it stays outside the exact-recovery topology because
+  it does not change the objective.
 - **Tiled forward-KL epilogue.** When the Draft/teacher logits are CUDA BF16 and
   Triton is available, a Triton kernel streams each vocabulary tile once for
   per-row statistics, merges them, and writes `(q - p) * T * grad` in backward;

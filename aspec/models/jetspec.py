@@ -172,7 +172,8 @@ class _ChunkedForwardKL(torch.autograd.Function):
 class JetSpecModel(DFlashModel):
     """DFlash block head with causal intra-block attention and forward KL."""
 
-    def __init__(self, *args, distillation_temperature=1.0, kl_chunk_rows=256, **kwargs):
+    def __init__(self, *args, distillation_temperature=1.0, kl_chunk_rows=256,
+                 teacher_logits_budget_bytes=TEACHER_LOGITS_BUDGET_BYTES, **kwargs):
         # Main JetSpec results use uniform per-position weights (gamma = 0).
         kwargs.setdefault("loss_decay_gamma", 0.0)
         super().__init__(*args, **kwargs)
@@ -204,6 +205,14 @@ class JetSpecModel(DFlashModel):
                 or kl_chunk_rows < 1):
             raise ValueError("JetSpec kl_chunk_rows must be a positive integer")
         self.kl_chunk_rows = int(kl_chunk_rows)
+        if (isinstance(teacher_logits_budget_bytes, bool)
+                or not isinstance(teacher_logits_budget_bytes, int)
+                or teacher_logits_budget_bytes < 0):
+            raise ValueError(
+                "JetSpec teacher_logits_budget_bytes must be a non-negative "
+                "integer; 0 disables teacher-logit retention"
+            )
+        self.teacher_logits_budget_bytes = int(teacher_logits_budget_bytes)
         self.last_kl_path = None
         if config is not None and hasattr(config, "block_size"):
             if int(config.block_size) != self.block_size:
@@ -272,7 +281,8 @@ class JetSpecModel(DFlashModel):
             torch.is_grad_enabled()
             and draft_logits.requires_grad
             and should_retain_teacher_logits(
-                active.numel(), vocabulary, projected_dtype
+                active.numel(), vocabulary, projected_dtype,
+                self.teacher_logits_budget_bytes,
             )
         )
         fused = use_fused_jetspec_kl(
