@@ -99,6 +99,22 @@ def test_tiled_kl_large_logits_are_finite():
     assert torch.isfinite(draft.grad).all()
 
 
+def test_tiled_kl_propagates_nan_teacher_row():
+    draft = _logits(2, 4097, seed=3).detach().requires_grad_(True)
+    target = _logits(2, 4097, seed=4)
+    target[0, 17] = float("nan")
+    actual = tiled_forward_kl_from_logits(draft, target, 1.0)
+    expected = _reference(draft.detach(), target, 1.0)
+    assert torch.isnan(actual[0])
+    torch.testing.assert_close(actual[1], expected[1], rtol=2e-3, atol=2e-3)
+    actual.sum().backward()
+    # Triton's max ignores NaN, so only the NaN column of that row must be NaN;
+    # the contract is that a bad row never looks finite, not that every column
+    # of it is NaN.
+    assert torch.isnan(draft.grad[0]).any()
+    assert torch.isfinite(draft.grad[1]).all()
+
+
 def test_tiled_kl_fails_closed():
     draft = _logits(2, 127)
     target = _logits(2, 127)
@@ -303,3 +319,13 @@ def test_model_dispatch_zero_budget_recomputes():
     result = model(**_model_inputs())
     assert model.last_kl_path == "tiled+recompute"
     assert torch.isfinite(result[0])
+
+
+def test_model_reports_a_nan_teacher_row():
+    model = _jetspec_model()
+    inputs = _model_inputs()
+    inputs["last_hidden_states"][0, 6] = float("nan")
+    with torch.no_grad():
+        result = model(**inputs)
+    assert model.last_kl_path == "tiled+recompute"
+    assert torch.isnan(result[0])

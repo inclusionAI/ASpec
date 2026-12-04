@@ -103,7 +103,9 @@ if not _triton_unavailable():
         zq_safe = tl.where(zq_total > 0.0, zq_total, 1.0)
         kl = (diff_total * inv_t / total_safe + (gmd_safe - gmt_safe) * inv_t
               - tl.log(total_safe) + tl.log(zq_safe))
-        loss = tl.where(total > 0.0, kl * temperature * temperature, 0.0)
+        # Only a row without valid columns sums to zero; a NaN row (NaN teacher
+        # or draft logits) must stay NaN instead of looking like a zero loss.
+        loss = tl.where(total == 0.0, 0.0, kl * temperature * temperature)
         tl.store(Loss + row, loss)
         tl.store(Norms + row * 4, gmt_safe)
         tl.store(Norms + row * 4 + 1, total_safe)

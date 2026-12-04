@@ -272,8 +272,9 @@ the gradient-norm difference is zero. The same run measured the five-layer Draft
 forward+backward at `719.81 ms` and the Draft-logit GEMM at `50.61 ms`, so the KL
 cell is about `13.6%` of that loss-side total and the fused+retained path saves
 about `9.9%` of it. The Draft cell disables dynamo and uses eager flex attention
-in the benchmark; production compiles the attention, so that share is an upper
-bound while the KL cells are unaffected. The benchmark fails instead of
+in the benchmark, so that share is the KL fraction measured with eager Draft
+attention rather than a bound: compiling the Draft would shorten the denominator
+and raise the KL share. The KL cells are unaffected. The benchmark fails instead of
 reporting a speedup when a cell's loss or gradient fingerprint moves away from
 the reference cell.
 
