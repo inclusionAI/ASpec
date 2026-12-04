@@ -19,6 +19,7 @@ from aspec.models.draft.jetspec import JetSpecConfig, JetSpecDraftModel
 from aspec.models.jetspec import (
     TEACHER_LOGITS_BUDGET_BYTES,
     JetSpecModel,
+    _ChunkedForwardKL,
     should_retain_teacher_logits,
 )
 from aspec.models.ops.direct_cp import DirectCPMetadata
@@ -320,17 +321,70 @@ def test_target_projection_uses_bounded_token_chunks(monkeypatch):
     inputs = make_inputs(batch=2)
     rows_per_projection = []
     original_linear = F.linear
+    original_mm = torch.mm
+
+    def record(rows):
+        if not torch.is_grad_enabled():
+            rows_per_projection.append(rows)
 
     def recording_linear(input, weight, bias=None):
-        if not torch.is_grad_enabled():
-            rows_per_projection.append(input.shape[0])
+        record(input.shape[0])
         return original_linear(input, weight, bias)
 
+    def recording_mm(input, mat2, *, out=None):
+        record(input.shape[0])
+        return original_mm(input, mat2, out=out)
+
     monkeypatch.setattr(F, "linear", recording_linear)
+    monkeypatch.setattr(torch, "mm", recording_mm)
     result, _ = run_and_capture(model, inputs)
     result[0].backward()
     assert rows_per_projection
     assert max(rows_per_projection) <= 3
+
+
+def test_retained_projection_keeps_fp64_under_autocast():
+    # FP64 is exempt from autocast, so the projection must not be narrowed to
+    # the buffer dtype: [10000, 10000] @ [[1.001, -1], [0, 0]] is [10, 0] in
+    # FP64 but would collapse to [0, 0] if cast to BF16.
+    hidden = torch.tensor([[10000.0, 10000.0]], dtype=torch.float64)
+    weight = torch.tensor([[1.001, -1.0], [0.0, 0.0]], dtype=torch.float64)
+    draft = torch.zeros(1, 2, dtype=torch.float64)
+    active = torch.tensor([0])
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss = _ChunkedForwardKL.apply(
+            draft, hidden, weight, 1.0, 4, active, True, False
+        )
+    teacher = torch.tensor([[10.0, 0.0]], dtype=torch.float64)
+    log_p = F.log_softmax(teacher.float(), dim=-1)
+    log_q = F.log_softmax(draft.float(), dim=-1)
+    expected = F.kl_div(log_q, log_p, reduction="none", log_target=True).sum(-1)
+    assert loss.item() > 0.1
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-7)
+
+
+def test_retained_projection_keeps_fp64_gradients_under_autocast():
+    # These teacher logits differ in FP64 but both round to 99840 in BF16, so a
+    # narrowed retained buffer would give backward an identical distribution.
+    hidden = torch.tensor([[100001.0, 100000.0]], dtype=torch.float64)
+    weight = torch.eye(2, dtype=torch.float64)
+    active = torch.tensor([0])
+
+    def run(retain):
+        draft = torch.zeros(1, 2, dtype=torch.float64, requires_grad=True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = _ChunkedForwardKL.apply(
+                draft, hidden, weight, 1.0, 4, active, retain, False
+            )
+            loss.sum().backward()
+        return loss.detach(), draft.grad.detach()
+
+    retained_loss, retained_grad = run(True)
+    recomputed_loss, recomputed_grad = run(False)
+    torch.testing.assert_close(retained_loss, recomputed_loss, rtol=1e-6, atol=1e-9)
+    torch.testing.assert_close(retained_grad, recomputed_grad, rtol=1e-6, atol=1e-9)
+    assert retained_loss.item() > 1e-4
+    assert retained_grad.abs().sum().item() > 1e-4
 
 
 def test_chunked_backward_preserves_forward_autocast_state(monkeypatch):

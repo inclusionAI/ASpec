@@ -27,12 +27,23 @@ _MAX_TEMPERATURE = math.sqrt(torch.finfo(torch.float32).max)
 TEACHER_LOGITS_BUDGET_BYTES = 4 * 1024**3
 
 
-def _projection_dtype(hidden):
-    """Dtype ``F.linear`` produces for the teacher projection."""
+def _projection_dtype(hidden, weight=None):
+    """Dtype ``F.linear`` produces for the teacher projection.
+
+    Autocast never narrows float64, so a float64 operand keeps the projection
+    in float64 regardless of the autocast dtype. Without autocast the result is
+    the usual dtype promotion of the two operands.
+    """
+    if hidden.dtype == torch.float64 or (
+        weight is not None and weight.dtype == torch.float64
+    ):
+        return torch.float64
     device_type = hidden.device.type
     if torch.is_autocast_enabled(device_type):
         return torch.get_autocast_dtype(device_type)
-    return hidden.dtype
+    if weight is None:
+        return hidden.dtype
+    return torch.promote_types(hidden.dtype, weight.dtype)
 
 
 def should_retain_teacher_logits(rows, vocab, dtype,
@@ -70,7 +81,7 @@ class _ChunkedForwardKL(torch.autograd.Function):
         ctx.autocast_dtype = torch.get_autocast_dtype(device_type)
         rows = draft_logits.shape[0]
         vocabulary = draft_logits.shape[1]
-        projected_dtype = _projection_dtype(hidden)
+        projected_dtype = _projection_dtype(hidden, lm_head_weight)
         if fused:
             if not draft_logits.is_cuda:
                 raise ValueError("fused JetSpec KL requires CUDA logits")
@@ -89,12 +100,28 @@ class _ChunkedForwardKL(torch.autograd.Function):
         if fused:
             norms = torch.empty((active.numel(), 4), dtype=torch.float32,
                                 device=draft_logits.device)
+        # Autocast leaves FP64 (and other non-narrowed) projections at their
+        # input dtype, so the direct-buffer GEMM only serves projections that
+        # already have the buffer dtype; everything else keeps the reference
+        # projection and copies the result in.
+        direct_projection = (
+            teacher_buffer is not None
+            and hidden.dtype == projected_dtype
+            and lm_head_weight.dtype == projected_dtype
+        )
         for start in range(0, active.numel(), chunk_rows):
             row_ids = active[start:start + chunk_rows]
             stop = start + row_ids.numel()
-            target_logits = F.linear(hidden.index_select(0, row_ids), lm_head_weight)
-            if teacher_buffer is not None:
-                teacher_buffer[start:stop] = target_logits
+            chunk_hidden = hidden.index_select(0, row_ids)
+            if direct_projection:
+                # Write the projection straight into the retained buffer: no
+                # chunk-sized temporary and no extra device-to-device copy.
+                target_logits = teacher_buffer[start:stop]
+                torch.mm(chunk_hidden, lm_head_weight.t(), out=target_logits)
+            else:
+                target_logits = F.linear(chunk_hidden, lm_head_weight)
+                if teacher_buffer is not None:
+                    teacher_buffer[start:stop] = target_logits
             draft_chunk = draft_logits.index_select(0, row_ids)
             if fused:
                 chunk, chunk_norms = _forward_from_logits(
@@ -274,7 +301,7 @@ class JetSpecModel(DFlashModel):
         # forward nor the saved state keeps every full-vocabulary chunk alive.
         # Retaining BF16 teacher logits within the budget skips the backward
         # teacher projection; the tiled epilogue replaces the FP32 softmax/KL.
-        projected_dtype = _projection_dtype(flat_hidden)
+        projected_dtype = _projection_dtype(flat_hidden, lm_head_weight)
         # Held-out evaluation runs this forward under no_grad, where a retained
         # teacher buffer would never be read by a backward.
         retain_teacher = (

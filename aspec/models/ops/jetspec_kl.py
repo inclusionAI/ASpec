@@ -99,13 +99,17 @@ if not _triton_unavailable():
         total = tl.sum(a * scale_t, 0)
         zq_total = tl.sum(zq * scale_d, 0)
         diff_total = tl.sum(diff * scale_t, 0)
-        total_safe = tl.where(total > 0.0, total, 1.0)
-        zq_safe = tl.where(zq_total > 0.0, zq_total, 1.0)
+        # A zero-mass row has an invalid (all -inf) teacher distribution. Store
+        # NaN for its normalizers so the loss and the backward probabilities stay
+        # NaN, as the PyTorch reference does, instead of a silent zero.
+        total_safe = tl.where(total > 0.0, total, float("nan"))
+        zq_safe = tl.where(zq_total > 0.0, zq_total, float("nan"))
         kl = (diff_total * inv_t / total_safe + (gmd_safe - gmt_safe) * inv_t
               - tl.log(total_safe) + tl.log(zq_safe))
-        # Only a row without valid columns sums to zero; a NaN row (NaN teacher
-        # or draft logits) must stay NaN instead of looking like a zero loss.
-        loss = tl.where(total == 0.0, 0.0, kl * temperature * temperature)
+        # Every tile covers at least one vocabulary column, so a zero-mass row
+        # means an invalid (all -inf) teacher distribution. Letting the NaN
+        # propagate matches the PyTorch log_softmax/kl_div reference.
+        loss = kl * temperature * temperature
         tl.store(Loss + row, loss)
         tl.store(Norms + row * 4, gmt_safe)
         tl.store(Norms + row * 4 + 1, total_safe)

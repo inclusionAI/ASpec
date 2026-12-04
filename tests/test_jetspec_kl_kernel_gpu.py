@@ -115,6 +115,19 @@ def test_tiled_kl_propagates_nan_teacher_row():
     assert torch.isfinite(draft.grad[1]).all()
 
 
+def test_tiled_kl_propagates_all_negative_inf_teacher_row():
+    draft = _logits(2, 127, seed=5).detach().requires_grad_(True)
+    target = _logits(2, 127, seed=6)
+    target[0] = float("-inf")
+    actual = tiled_forward_kl_from_logits(draft, target, 1.0)
+    expected = _reference(draft.detach(), target, 1.0)
+    assert torch.isnan(actual[0]) and torch.isnan(expected[0])
+    torch.testing.assert_close(actual[1], expected[1], rtol=2e-3, atol=2e-3)
+    actual.sum().backward()
+    assert torch.isnan(draft.grad[0]).any()
+    assert torch.isfinite(draft.grad[1]).all()
+
+
 def test_tiled_kl_fails_closed():
     draft = _logits(2, 127)
     target = _logits(2, 127)
