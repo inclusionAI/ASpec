@@ -272,7 +272,6 @@ class TrainingConfig:
 
     # DSpark-specific parameters (used by DSpark trainer only)
     # Precision of the frozen Draft LM head during training (SM90 FP8, CP1).
-    dspark_loss_normalization: str = "microbatch"
     dspark_lm_head_precision: str = "bf16"
     dspark_num_anchors: int = 512
     dspark_num_target_layers: int = 5

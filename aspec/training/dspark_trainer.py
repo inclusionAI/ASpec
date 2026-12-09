@@ -73,11 +73,6 @@ class DSparkTrainer(DFlashTrainer):
     def _backward_loss_terms(
         self, loss_numerator, loss_denominator, accumulation_steps, batch_idx, num_batches,
     ):
-        if self.args.dspark_loss_normalization == "optimizer_step":
-            return super()._backward_loss_terms(
-                loss_numerator, loss_denominator, accumulation_steps, batch_idx, num_batches,
-            )
-
         denominator = loss_denominator.detach().float().clone()
         world_size = 1
         if dist.is_initialized():

@@ -172,10 +172,6 @@ class TorchTPDSparkTrainer(DSparkTrainer):
         dist.all_reduce(self._partial_buffer, group=self.tp_group)
         torch._foreach_copy_(flat, self._partial_views)
 
-    def _normalize_accumulated_gradients(self, local_denominator, accumulation_steps):
-        self._finish_gradient_sync()
-        return super()._normalize_accumulated_gradients(local_denominator, accumulation_steps)
-
     def pop_committed_work(self, optimizer_step):
         local = super().pop_committed_work(optimizer_step)
         participants = [None] * self.tp_size
