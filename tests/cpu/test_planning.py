@@ -57,6 +57,27 @@ def _local_qwen_target(tmp_path, *, max_position_embeddings=262144):
     return target
 
 
+def test_dspark_loss_normalization_plan_and_resume():
+    from aspec.training.checkpoint import (
+        _logical_training_topology,
+        _validate_exact_resume_topology,
+    )
+
+    plan = compile_execution_plan(_config())
+    args = plan.to_runtime_args()
+    assert args.dspark_loss_normalization == plan.workload.objective["loss_normalization"] == "microbatch"
+    topology = _logical_training_topology(args, args.world_size)
+    metadata = {"world_size": args.world_size, "training_topology": topology}
+    _validate_exact_resume_topology(args, metadata)
+    del topology["training_objective"]["loss_normalization"]
+    with pytest.raises(RuntimeError, match="dspark_loss_normalization=optimizer_step"):
+        _validate_exact_resume_topology(args, metadata)
+    legacy = compile_execution_plan(_config(**{"training.dspark_loss_normalization": "optimizer_step"}))
+    _validate_exact_resume_topology(legacy.to_runtime_args(), metadata)
+    with pytest.raises(PlanCompileError, match="dspark_loss_normalization"):
+        compile_execution_plan(_config(**{"training.dspark_loss_normalization": "unknown"}))
+
+
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
 def test_dspark_head_precision_reaches_trainer_and_resume(precision):
     from aspec.training.checkpoint import (

@@ -285,6 +285,11 @@ def _load_draft_descriptor(config: DictConfig) -> dict[str, Any]:
             f"Draft architecture {architecture!r} is outside the current DSpark/DFlash/DFlash2/EAGLE3 scope"
         )
 
+    if family == "dspark" and _select(config, "training.dspark_loss_normalization", "microbatch") not in {
+        "microbatch", "optimizer_step",
+    }:
+        raise PlanCompileError("training.dspark_loss_normalization must be 'microbatch' or 'optimizer_step'")
+
     head_precision = _select(config, "training.dspark_lm_head_precision", "bf16")
     if head_precision not in {"bf16", "fp8"}:
         raise PlanCompileError("training.dspark_lm_head_precision must be 'bf16' or 'fp8'")
@@ -1695,6 +1700,7 @@ def _workload(
             "loss_decay_gamma": _select(config, "training.dspark_loss_decay_gamma"),
             "ce_loss_alpha": _select(config, "training.dspark_ce_loss_alpha"),
             "l1_loss_alpha": _select(config, "training.dspark_l1_loss_alpha"),
+            "loss_normalization": _select(config, "training.dspark_loss_normalization", "microbatch"),
             "lm_head_precision": _select(config, "training.dspark_lm_head_precision", "bf16"),
             "confidence_head_alpha": _select(
                 config, "training.dspark_confidence_head_alpha"

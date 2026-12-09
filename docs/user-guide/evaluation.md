@@ -24,6 +24,15 @@ The L1 term is the raw distance, not half the distance used in the acceptance fo
 `eval/simulated_acc_len` measures proxy **extra Draft tokens**, not real verifier acceptance.
 Different auxiliary objectives are not directly sortable by one loss number.
 
+DSpark defaults to `training.dspark_loss_normalization: microbatch`, following the
+[DeepSpec training objective](https://github.com/deepseek-ai/DeepSpec/blob/005e03b81cec38b7da6399833d609ee89a2587f2/deepspec/modeling/dspark/loss.py#L229). Each microbatch
+sums the effective supervision weights across the Draft data-parallel group. Backward
+normalizes by that sum, then averages the gradients across accumulation microbatches.
+An entirely masked microbatch contributes zero. Reported component means pool weights
+across the full optimizer step. To resume a checkpoint created before this option was
+introduced, set `training.dspark_loss_normalization: optimizer_step` to retain its
+original gradient weighting.
+
 DSpark also reports `train/accept_rate@0` through the last block position and
 `train/tau_probabilistic`, with corresponding `eval/` metrics. `accept_rate@i` is the
 **analytical acceptance rate (distribution overlap)**

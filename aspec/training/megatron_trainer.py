@@ -125,13 +125,16 @@ class MegatronDSparkTrainer(DSparkTrainer):
         ddp._aspec_load_checkpoint_state = lambda state: load_model_checkpoint_state(model, state)
         return ddp
 
-    def _normalize_accumulated_gradients(self, local_denominator, accumulation_steps):
+    def _finish_gradient_sync(self):
         self.model.finish_grad_sync()
         if self.tp_size > 1:
             flattened = [g.view(-1) for g in self._tp_partial_gradients]
             torch._foreach_copy_(self._tp_partial_views, flattened)
             dist.all_reduce(self._tp_partial_buffer, group=self.groups.tp)
             torch._foreach_copy_(flattened, self._tp_partial_views)
+
+    def _normalize_accumulated_gradients(self, local_denominator, accumulation_steps):
+        self._finish_gradient_sync()
         denominator = local_denominator.detach().clone()
         dist.all_reduce(denominator, group=self.dp_group)
         scale = torch.where(
