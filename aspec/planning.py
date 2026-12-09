@@ -1695,7 +1695,6 @@ def _workload(
             "loss_decay_gamma": _select(config, "training.dspark_loss_decay_gamma"),
             "ce_loss_alpha": _select(config, "training.dspark_ce_loss_alpha"),
             "l1_loss_alpha": _select(config, "training.dspark_l1_loss_alpha"),
-            "loss_normalization": "microbatch",
             "lm_head_precision": _select(config, "training.dspark_lm_head_precision", "bf16"),
             "confidence_head_alpha": _select(
                 config, "training.dspark_confidence_head_alpha"

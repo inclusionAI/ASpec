@@ -100,7 +100,6 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
                   "ce_loss_alpha", "l1_loss_alpha")
         if prefix == "dspark":
             topology["training_objective"]["lm_head_precision"] = getattr(args, "dspark_lm_head_precision", "bf16")
-            topology["training_objective"]["loss_normalization"] = "microbatch"
             fields += ("confidence_head_alpha",)
             for side in ("target", "draft"):
                 for name, default in (("temperature", 1.0), ("top_p", 1.0), ("top_k", -1)):

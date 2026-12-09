@@ -23,7 +23,6 @@ from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf
-from omegaconf.errors import ConfigKeyError
 
 from aspec.config.train_config import Config, load_config
 from aspec.planning import PlanCompileError, compile_execution_plan
@@ -56,25 +55,6 @@ def _local_qwen_target(tmp_path, *, max_position_embeddings=262144):
         encoding="utf-8",
     )
     return target
-
-
-def test_dspark_loss_normalization_plan_and_resume():
-    from aspec.training.checkpoint import (
-        _logical_training_topology,
-        _validate_exact_resume_topology,
-    )
-
-    plan = compile_execution_plan(_config())
-    args = plan.to_runtime_args()
-    topology = _logical_training_topology(args, args.world_size)
-    objective = topology["training_objective"]
-    assert plan.workload.objective["loss_normalization"] == objective["loss_normalization"] == "microbatch"
-    metadata = {"world_size": args.world_size, "training_topology": topology}
-    _validate_exact_resume_topology(args, metadata)
-    del objective["loss_normalization"]
-    _validate_exact_resume_topology(args, metadata)
-    with pytest.raises(ConfigKeyError, match="dspark_loss_normalization"):
-        _config(**{"training.dspark_loss_normalization": "optimizer_step"})
 
 
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
