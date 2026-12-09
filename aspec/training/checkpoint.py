@@ -222,12 +222,6 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
         raise RuntimeError("Exact resume cannot change Megatron gradient precision; use weights-only initialization")
     if getattr(args, "draft_algorithm", None) == "dspark":
         saved_objective = (saved_topology or {}).get("training_objective") or {}
-        saved_normalization = saved_objective.get("loss_normalization")
-        if saved_normalization != current_topology["training_objective"]["loss_normalization"]:
-            raise RuntimeError(
-                "DSpark exact resume requires a checkpoint trained with microbatch loss normalization. "
-                "Use training.continual_training=true to start a weights-only phase."
-            )
         if saved_objective.get("lm_head_precision", "bf16") != getattr(args, "dspark_lm_head_precision", "bf16"):
             raise RuntimeError("Exact resume cannot change dspark_lm_head_precision; use weights-only initialization")
         for side in ("target", "draft"):

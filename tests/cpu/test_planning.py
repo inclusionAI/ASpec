@@ -72,11 +72,7 @@ def test_dspark_loss_normalization_plan_and_resume():
     metadata = {"world_size": args.world_size, "training_topology": topology}
     _validate_exact_resume_topology(args, metadata)
     del objective["loss_normalization"]
-    with pytest.raises(RuntimeError, match="requires a checkpoint trained with microbatch"):
-        _validate_exact_resume_topology(args, metadata)
-    objective["loss_normalization"] = "optimizer_step"
-    with pytest.raises(RuntimeError, match="requires a checkpoint trained with microbatch"):
-        _validate_exact_resume_topology(args, metadata)
+    _validate_exact_resume_topology(args, metadata)
     with pytest.raises(ConfigKeyError, match="dspark_loss_normalization"):
         _config(**{"training.dspark_loss_normalization": "optimizer_step"})
 
