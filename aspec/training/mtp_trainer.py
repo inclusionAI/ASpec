@@ -32,9 +32,8 @@ class MTPTrainer(Eagle3Trainer):
         status = dict(Trainer.get_feature_contract_status(self))
         status["mtp_steps"] = self.args.mtp_steps
         status["mtp_gradient_checkpointing"] = bool(self.args.gradient_checkpointing)
-        draft_attention = observed_draft_attention_policy(
-            getattr(self, "draft_model", None)
-        )
+        draft = getattr(self, "draft_model", None)
+        draft_attention = observed_draft_attention_policy(draft, layers=getattr(draft, "layers", None))
         if draft_attention is not None:
             status["draft_attention"] = draft_attention
         return status

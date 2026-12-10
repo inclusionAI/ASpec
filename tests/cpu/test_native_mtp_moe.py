@@ -122,6 +122,11 @@ def test_native_moe_rejects_replacing_its_native_ffn():
         NativeMTPConfig(native_config=native_config(), ffn_type="dense")
 
 
+def test_native_moe_rejects_independent_predictors():
+    with pytest.raises(ValueError, match="one Draft prediction layer"):
+        NativeMTPConfig(native_config=native_config(), num_hidden_layers=3)
+
+
 def test_native_moe_ce_and_gradients_match_explicit_teacher_forcing():
     torch.manual_seed(91)
     draft = model()
