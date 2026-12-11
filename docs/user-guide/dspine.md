@@ -1,10 +1,10 @@
 # DSpine Draft training
 
 DSpine adds adjacent-token injection, persistent transfer codes and candidate
-refinement on the retained DFlash block backbone. ASpec now supports the
-model/objective, Plan compilation, the trainer, exact resume, a catalog recipe
-and held-out observations. Native export, proposal consumers and serving
-acceptance remain follow-ups.
+refinement on the retained DFlash block backbone. ASpec supports the
+model/objective, Plan compilation, the trainer, exact resume, a catalog recipe,
+held-out observations, native export/strict reload and a proposal consumer.
+SGLang serving acceptance remains a follow-up.
 
 ## References
 
@@ -187,6 +187,36 @@ steps 5–8 losses bit-for-bit (`3934.951172`, `4017.343262`, `2830.446533`,
 integration/recovery evidence on synthetic data, not convergence, throughput or
 acceptance.
 
-The published DSpine checkpoint layout uses a `dflash_config` code bridge and a
-serving-specific candidate sampler. Native export, proposal consumer/acceptance
-and a bounded SpecForge comparison remain follow-up work.
+## Native export and proposal consumer
+
+`aspec recipes export dspine` (or `convert_to_hf --format aspec`) writes a native
+asset that strictly reloads every tensor, including the persistent
+`transfer_codes`, `transfer_ready` flag and the adjacent-injection readouts,
+writes and gates. The frozen Target output head is borrowed, not stored, so the
+native manifest lists it under `borrowed_tensors`. The published checkpoint's
+`dflash_config.selected_prefix_code_bridge` layout is normalized into ASpec's
+flat `dspine_config` on load, and `official_dspine_config` maps it back on request.
+The bridge keeps the token-code width (`code_size`, ASpec `transfer_rank`)
+separate from the projected message width (`rank`, ASpec `message_size`); the
+`exact_sender` last-write refinement object supplies the shortlist width
+(`head_topk`, ASpec `top_k`), and the bridge write covers every one-based draft
+layer. A pinned Tencent `config.json` round-trips in both directions, and the
+decoder-depth/`target_layer_ids` swap follows the Domino export contract.
+SGLang serving export fails closed because the published layout uses a
+serving-specific candidate sampler that ASpec does not represent; use
+`--format aspec`.
+
+`aspec.draft_artifact.DSpineConsumer` builds one block proposal from a known
+prefix, ordered Target layer features and the borrowed Target output head. It
+runs the block-parallel DFlash backbone with the same causal block mask as
+training, takes the draft's own top-k shortlist and rescores each position
+sequentially with the exact last-write refinement. Each position uses the token
+selected at the previous position as its predecessor (the anchor for the first
+proposal), matching the training refinement contract. It fails closed on a
+wrong algorithm, block size, uninitialized transfer space, missing head shape or
+a proposal beyond `max_position_embeddings`. The caller still owns the verifier,
+KV cache and acceptance.
+
+The published DSpine checkpoint layout also carries a serving-specific candidate
+sampler; SGLang decode acceptance and a bounded SpecForge comparison remain
+follow-up work.
