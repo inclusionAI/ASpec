@@ -174,9 +174,9 @@ for the native Qwen3.5-MoE predictor in Qwen3.6-35B-A3B, including its routed an
 Final post-norm feature at position `t` plus token `t+1` predicts token `t+2`; later rollout depths
 reuse normalized predictor state. Neither is an independently randomized EAGLE model.
 
-Use the normal CLI and [recovery workflow](training.md). The Dense predictor supports SDPA at CP1
-and an independently validated FA4 packed path with CP when there are enough Draft GPUs and the
-geometry is compatible. The Qwen3.6 MoE recipe is SDPA CP1 only: FA4 backward with this
+Use the normal CLI and [recovery workflow](training.md). The recurrent Dense predictor supports
+SDPA at CP1 and FA4 packing with CP when there are enough Draft GPUs and the geometry is
+compatible. The Qwen3.6 MoE recipe is SDPA CP1 only: FA4 backward with this
 predictor's `head_dim=256` fails on SM100 with the pinned flash-attn-4, and planning rejects that
 combination. Export/stitch preserves the shared Target bindings for both Dense and Qwen3.6 MoE
 predictors; the MoE draft config uses the loader-facing `model_type=qwen3_5_moe` and
@@ -197,6 +197,10 @@ flag. A format manifest does not replace testing the particular exported asset w
 
 To train three independent predictors, use the 9B recipe with the three-layer Draft config.
 Set the training and evaluation data paths as for the single-layer recipe.
+
+The recipe uses SDPA at CP1. With FA4 packing, all three predictors completed a forward
+and backward pass on a single GPU. Context parallelism (CP > 1) remains unvalidated for
+independent predictors.
 
 ```bash
 aspec --config configs/recipes/qwen3_5_9b_mtp.yaml \
