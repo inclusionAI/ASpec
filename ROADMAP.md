@@ -19,7 +19,8 @@ The authoritative details and limitations are in [supported paths](docs/support.
 - [ ] [Megatron-Core backends](https://github.com/inclusionAI/ASpec/issues/42) for Target feature
   generation and Draft training, with explicit compatibility boundaries and preserved training,
   recovery and export semantics.
-- [ ] Multi-node multi-Draft training: share compatible Target features across independent Draft
+- [x] Static multi-node multi-Draft training with independent packing:
+  share compatible Target features across independent Draft
   experiments, preserving per-Draft progress and checkpoint recovery without requiring a shared filesystem.
 - [ ] Elastic membership and broader failure recovery.
 
