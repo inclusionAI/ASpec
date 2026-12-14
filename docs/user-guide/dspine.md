@@ -48,6 +48,11 @@ SDPA/FA4/cuDNN training and whole-model compile fail closed at Plan time.
 
 ### Loss epilogue
 
+The Draft projects a contiguous list of proposals through the frozen vocabulary
+head. Packing the positions after each anchor closes the gap left by the skipped
+row and lets the projection use a single matrix multiplication across blocks.
+The block layout, candidate order and loss weights are unchanged.
+
 On SM90 CUDA BF16 logits, the full-vocabulary L1 term uses
 `aspec.models.ops.tiled_l1.tiled_l1_from_logits`, the same tiled FP32 epilogue
 used by DSpark. It stores normalization statistics and BF16 logits instead of
