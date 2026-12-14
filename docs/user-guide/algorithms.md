@@ -234,6 +234,40 @@ Reload with `aspec.draft_artifact.load_native_draft`. Pass the zero-based `depth
 `predict` at each step. Measuring decoding acceptance requires a serving consumer
 that selects the corresponding predictor at each depth.
 
+## Step-3.7-Flash MTP
+
+`Step3p7MTP.from_pretrained` loads the frozen token embedding and three Dense predictors
+from [Step-3.7-Flash](https://modelscope.cn/models/stepfun-ai/Step-3.7-Flash).
+The published checkpoint stores layers 45–47 and the embedding in `model-00024.safetensors`.
+Keep that shard, `config.json` and `model.safetensors.index.json` together in a local directory.
+
+For an unpadded prefix of length `T`, pass the Target states before the final norm,
+their positions and the original tokens including three more tokens after the prefix.
+At position `t`, zero-based depth `d` consumes token `t+d+1` and predicts token `t+d+2`.
+Each layer passes its state to the next layer before applying its own output norm and head.
+
+```python
+from aspec.models.draft.step3p7_mtp import Step3p7MTP
+
+draft = Step3p7MTP.from_pretrained(checkpoint_dir).to(target_states)
+states = draft(input_ids, target_states, position_ids)  # [B, T+3], [B, T, H], [B, T]
+logits = [draft.compute_logits(state[:, -1], depth=d) for d, state in enumerate(states)]
+```
+
+To check the model on one GPU, place the published `configuration_step3p7.py`,
+`modeling_step3p7.py` and `vision_encoder.py` in a separate directory. The check verifies
+their hashes before loading the reference decoder. It compares states, full-vocabulary
+logits and gradients at all three depths using fixed inputs and the
+[SGLang chain convention](https://github.com/sgl-project/sglang/blob/v0.5.21/python/sglang/srt/models/step3p5_mtp.py).
+
+```bash
+python -m tools.validation.step3p7_mtp_reference \
+  --checkpoint /path/to/Step-3.7-Flash --reference-dir /path/to/step_reference
+```
+
+This model-level check covers teacher forcing. Trainer integration, exact resume,
+export and decoding acceptance are outside its scope.
+
 ## Medusa heads-only
 
 `aspec/config/medusa_qwen3_8b_draft_config.json` trains K parallel heads on the frozen Target's
