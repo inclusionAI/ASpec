@@ -229,6 +229,8 @@ def _serving_config(raw_config: dict) -> dict:
             "SGLang has no verified candidate-tree Medusa loader")
 
     if raw_config.get("architectures") == ["NativeMTPDraftModel"]:
+        if raw_config.get("num_hidden_layers", 1) > 1:
+            raise NotImplementedError("Independent MTP predictors require --format aspec")
         native = json.loads(json.dumps(raw_config["native_config"]))
         if native.get("model_type") == "qwen3_5_moe_text":
             # SGLang's Qwen3_5ForCausalLMMTP is multimodal-aware and reads its
