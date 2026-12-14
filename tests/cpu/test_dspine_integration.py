@@ -228,17 +228,11 @@ def test_alignment_prepass_pools_window_and_restores_rng(monkeypatch):
     denominators = iter([4.0, 6.0])
     calls = []
 
-    def fake_forward(batch, *, anchor_seed=None):
+    def fake_forward(batch, *, anchor_seed=None, alignment_prepass=False):
+        assert alignment_prepass
         calls.append((torch.is_grad_enabled(), anchor_seed))
         torch.rand(1)
-        return (
-            None, None, None, None, None,
-            {"dspine/backbone_ce": (
-                torch.tensor(next(ce_values)),
-                torch.tensor(next(denominators)),
-            )},
-            None,
-        )
+        return torch.tensor(next(ce_values)), torch.tensor(next(denominators))
 
     trainer._forward = fake_forward
     batches = [{"row": 0}, {"row": 1}]
