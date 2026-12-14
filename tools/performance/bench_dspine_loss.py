@@ -136,6 +136,9 @@ def _grad_fingerprint(model):
 
 def _run_cell(name, args, model, inputs, fused):
     real_use = dspine_module.use_sm90_tiled_l1
+    reuse = model._reuse_context_teacher_projection
+    # Keep the reference projection identical to the original PyTorch path.
+    model._reuse_context_teacher_projection = fused and reuse
     dspine_module.use_sm90_tiled_l1 = real_use if fused else (lambda *_: False)
     try:
         def step():
@@ -185,6 +188,7 @@ def _run_cell(name, args, model, inputs, fused):
             "grads": grads,
         }
     finally:
+        model._reuse_context_teacher_projection = reuse
         dspine_module.use_sm90_tiled_l1 = real_use
 
 

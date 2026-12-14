@@ -92,6 +92,7 @@ def test_dspine_tiled_l1_matches_reference(monkeypatch):
     model.train()
     real_use = dspine_module.use_sm90_tiled_l1
 
+    model._reuse_context_teacher_projection = False
     monkeypatch.setattr(dspine_module, "use_sm90_tiled_l1", lambda *_: False)
     loss_ref, *_ = model(**inputs, global_step=0, total_steps=1)
     assert model.l1_loss_backend == "torch"
@@ -104,6 +105,7 @@ def test_dspine_tiled_l1_matches_reference(monkeypatch):
     model.zero_grad(set_to_none=True)
 
     monkeypatch.setattr(dspine_module, "use_sm90_tiled_l1", real_use)
+    model._reuse_context_teacher_projection = True
     loss_fused, *_ = model(**inputs, global_step=0, total_steps=1)
     assert model.l1_loss_backend == "tiled_fp32"
     loss_fused.backward()
@@ -115,6 +117,48 @@ def test_dspine_tiled_l1_matches_reference(monkeypatch):
             continue
         assert name in grads_ref, name
         _assert_gradient_close(param.grad, grads_ref[name], name)
+
+
+def test_indexed_teacher_preserves_batched_shortlists_and_gradients(monkeypatch):
+    import aspec.models.ops.tiled_l1 as tiled
+
+    torch.manual_seed(42)
+    model = _make_model().to(device="cuda", dtype=torch.bfloat16).train()
+    inputs = _make_inputs()
+    for key in inputs.keys() - {"lm_head_weight"}:
+        inputs[key] = torch.cat([inputs[key], inputs[key].clone()])
+    inputs["last_hidden_states"][1].neg_()
+    inputs["injected_keep_mask"][1, -2:] = False
+    model.draft_model.initialize_transfer_space(inputs["lm_head_weight"])
+    original = tiled.tiled_l1_from_logits
+    seen = []
+
+    def capture(logits, target, **kwargs):
+        seen.append((target.shape, kwargs.get("target_indices")))
+        return original(logits, target, **kwargs)
+
+    monkeypatch.setattr(tiled, "tiled_l1_from_logits", capture)
+    indexed = model(**inputs)
+    indexed[0].backward()
+    grads = [p.grad.clone() for p in model.parameters() if p.grad is not None]
+    model.zero_grad(set_to_none=True)
+    shape, rows = seen.pop()
+    assert shape == (64, 4097)
+    anchors = inputs["injected_anchors"] * inputs["injected_keep_mask"]
+    expected = anchors[..., None] + torch.arange(7, device="cuda")
+    expected[1] += 32
+    torch.testing.assert_close(rows, expected.flatten())
+
+    # Keep the same tiled epilogue, but force the original expanded teacher.
+    model._reuse_context_teacher_projection = False
+    expanded = model(**inputs)
+    expanded[0].backward()
+    assert seen == [((16, 7, 4097), None)]
+    torch.testing.assert_close(indexed, expanded)
+    for actual, expected in zip(
+        (p.grad for p in model.parameters() if p.grad is not None), grads, strict=True
+    ):
+        _assert_gradient_close(actual, expected, "indexed teacher")
 
 
 def test_tiled_l1_launches_on_tensor_device():
