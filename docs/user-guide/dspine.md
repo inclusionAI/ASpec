@@ -46,6 +46,20 @@ SDPA/FA4/cuDNN training and whole-model compile fail closed at Plan time.
 - `DSpineTrainer` reuses the DFlash optimizer/checkpoint path and adds the
   accumulation-window replay described below.
 
+### Training anchor buckets
+
+The normal training sampler draws the full configured anchor budget. After
+sampling, DSpine trims the unused suffix to the largest number of kept anchors
+in any row, rounded up to 64 slots and capped by the original budget. One
+device scalar determines the width for the whole microbatch. Empty batches
+retain one masked bucket and still participate in backward and normalization.
+Evaluation and explicitly injected anchor layouts keep their original widths.
+
+Replacement masks use the original draw shape, including discarded slots.
+The number, order and weights of supervised proposals are unchanged. Different
+kernel shapes can affect floating-point rounding. The first use of a new
+bucket may trigger compilation.
+
 ### Loss epilogue
 
 On SM90 CUDA BF16 logits, the full-vocabulary L1 term uses
