@@ -26,8 +26,8 @@ confidence head learns the detached Draft/Target probability overlap.
 
 DeepSpec uses next-token CE and full L1 distillation with contiguous supervision.
 The optional Red Hat recipe uses teacher-argmax CE, total variation and independent
-slot supervision with per-row normalization. Both return additive loss terms so the
-trainer can normalize across ranks and gradient-accumulation steps.
+slot supervision with per-row normalization. The trainer normalizes each microbatch
+across ranks and averages the resulting gradients over the optimizer step.
 
 The default loss is adapted from DeepSeek's DeepSpec (deepspec/modeling/dspark/loss.py,
 MIT). The Red Hat objective reimplements vllm-project/speculators b9c51bc DSpark
@@ -182,7 +182,7 @@ class DSparkModel(DFlashModel):
         return torch.ones_like(k, dtype=torch.float32)
 
     def _speculators_row_weights(self, mask, decay_weights):
-        """Normalize within a logical row before pooling rows across DP/microsteps."""
+        """Normalize each logical row before averaging rows in the global microbatch."""
         valid = mask.sum((1, 2), keepdim=True)
         if self.draft_context_parallel_size > 1:
             dist.all_reduce(valid, group=self.direct_cp_group)
@@ -520,8 +520,7 @@ class DSparkModel(DFlashModel):
             sum(parts[1:], parts[0]) for parts in zip(*head_terms, strict=True)
         )
 
-        # The trainer pools these additive terms over the entire optimizer window
-        # before compensating for FSDP's mean gradient reduction.
+        # The trainer reduces the denominator across ranks for this microbatch.
         loss_numerator = (
             self.ce_loss_alpha * ce_num
             + self.l1_loss_alpha * distance_num
@@ -544,11 +543,7 @@ class DSparkModel(DFlashModel):
         )
         loss = loss_numerator / local_den.clamp(min=1e-6)
 
-        # Per-component terms for logging only — lets you watch L1 fall while the
-        # greedy-CE proxy plateaus. Reported as numerator/denominator rather than a
-        # local mean so the trainer can pool them over the same window as the
-        # objective; averaging per-micro-batch means would let these curves drift
-        # away from the loss actually optimized.
+        # Report additive component statistics for aggregation across ranks.
         component_denominator = local_den.detach()
         loss_components = {
             "ce_loss": (ce_num.detach(), component_denominator),

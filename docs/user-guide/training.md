@@ -188,11 +188,12 @@ Dataset metadata binds the Target configuration, tokenizer and weights by SHA256
 ## DSpark loss recipes
 
 Set `training.dspark_loss_recipe` in the run YAML or pass it as a CLI override.
-Omitting it selects `deepspec`.
+Omitting it selects `deepspec`. Both recipes reduce each microbatch across Draft ranks
+and average the microbatch gradients over the optimizer step.
 
 | Recipe | CE label at anchor `a`, slot `k` | Distribution term | Supervision and reduction |
 | --- | --- | --- | --- |
-| `deepspec` | Data token at `a+k+1` | Full L1 | Use the contiguous supervised prefix starting at `a+1`. Divide the decayed sum by total valid decay weight across the optimizer window. |
+| `deepspec` | Data token at `a+k+1` | Full L1 | Use the contiguous supervised prefix starting at `a+1`. Divide the decayed sum by the total valid decay weight in the global microbatch. |
 | `speculators_redhat_v1` | Teacher argmax at `a+k` | Total variation (TV) | Read the mask at each `a+k` independently. Divide each row's decayed sum by its valid slot count, then average the rows. An empty row contributes zero. |
 
 Both use the observed token at `a+k` for the Markov head. The confidence head learns
@@ -204,7 +205,8 @@ In a packed batch the Red Hat reduction counts each physical packed row once.
 The Red Hat objective reimplements the GLM-5.3-Flash draft's pinned Speculators loss
 on ASpec's sampled anchors, with document-local supervision. Anchor selection, Draft
 architecture, Target feature capture and optimizer are configured separately.
-Exact resume requires the saved recipe. Checkpoints predating this field use `deepspec`.
+Exact resume requires matching loss normalization and recipe. An omitted recipe means
+`deepspec`. Checkpoints without the microbatch normalization policy require a weights-only restart.
 Use weights-only initialization to change recipes. [Upstream loss and reductions](https://github.com/vllm-project/speculators/tree/b9c51bcfc134923eae2b6a6f8246ae3500d5c42f/src/speculators/losses)
 
 On Hopper (SM90) and Blackwell (SM100), the Draft training environment runs contiguous BF16 Red Hat logits through

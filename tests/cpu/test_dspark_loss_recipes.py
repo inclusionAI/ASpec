@@ -113,32 +113,40 @@ def test_speculators_fused_tv_subgradient_at_partial_tie():
     torch.testing.assert_close(ce, F.cross_entropy(draft, labels, reduction="none"))
 
 
-def test_cp_shards_contribute_one_row_across_accumulation_steps(monkeypatch):
+def test_speculators_cp_counts_rows_within_each_microbatch(monkeypatch):
     model = DSparkModel(TinyDraft(), block_size=4, loss_recipe=RECIPE)
     model.draft_context_parallel_size = 2
     model.direct_cp_group = object()
     coefficient = torch.tensor(1.0, requires_grad=True)
-    numerator = denominator = 0
-    expected_rows = []
-    for valid in ([1, 0, 0, 0, 1, 1, 1, 1], [0, 0, 0, 0, 1, 0, 0, 0]):
-        mask = torch.tensor(valid).float().view(1, 2, 4)
+    trainer = DSparkTrainer.__new__(DSparkTrainer)
+    # The second microbatch has an extra empty row. Pooling rows over the
+    # optimizer step would give this microbatch twice the weight of the first.
+    batches = [
+        [[1, 0, 0, 0, 1, 1, 1, 1]],
+        [[0, 0, 0, 0, 1, 0, 0, 0], [0] * 8],
+    ]
+    expected = []
+    for index, valid in enumerate(batches):
+        mask = torch.tensor(valid).float().view(-1, 2, 4)
         decay = torch.exp(-torch.arange(4) / 4)
-        values = torch.arange(1.0, 9.0).view_as(mask)
-        expected_rows.append((values * mask * decay).sum() / (mask.sum() + 1e-5))
+        values = torch.arange(1.0, 9.0).view(1, 2, 4)
+        row_losses = (values * mask * decay).sum((1, 2)) / (mask.sum((1, 2)) + 1e-5)
+        expected.append(row_losses.mean())
+        numerator = denominator = 0
         for rank in range(2):
             local = mask[:, rank : rank + 1]
 
             def all_reduce(count, group):
                 assert group is model.direct_cp_group
-                count.add_(mask[:, 1 - rank].sum())
+                count.add_(mask[:, 1 - rank].sum(-1).view(-1, 1, 1))
 
             monkeypatch.setattr("aspec.models.dspark.dist.all_reduce", all_reduce)
             weights, _, rows = model._speculators_row_weights(local, local * decay)
             numerator += (coefficient * values[:, rank : rank + 1] * weights).sum()
             denominator += rows
-    assert denominator == 2
-    (numerator / denominator).backward()
-    torch.testing.assert_close(coefficient.grad, torch.stack(expected_rows).mean())
+        assert denominator == len(valid)
+        trainer._backward_loss_terms(numerator, denominator, len(batches), index, len(batches))
+    torch.testing.assert_close(coefficient.grad, torch.stack(expected).mean())
 
 
 def test_ce_only_speculators_requires_teacher():
