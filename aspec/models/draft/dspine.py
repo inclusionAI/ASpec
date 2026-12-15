@@ -18,7 +18,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from aspec.config.draft_attention import resolve_draft_head_layout
 from aspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
+
+# The published DSpine bridge carries these normalization constants alongside
+# the code width and message width. ASpec's trained transfer space uses its own
+# whitening, but Tencent's pinned parser requires them, so exports keep the
+# reference values instead of inventing new semantics.
+_PUBLISHED_BRIDGE_EPS = 1e-6
+_PUBLISHED_BRIDGE_KAPPA = 10.0
 
 
 @dataclass(frozen=True)
@@ -125,6 +133,341 @@ class DSpineConfig(DFlashConfig):
             if getattr(self, stage, None) is not None:
                 raise ValueError("DSpine is not integrated with sparse-attention training")
         self.dspine_config = asdict(options)
+
+
+def normalize_official_dspine_config(raw: dict) -> dict:
+    """Translate the published DSpine config layout into ASpec's flat layout.
+
+    The reference checkpoint publishes ``architectures=["DFlashDraftModel"]``,
+    ``model_type="qwen3"`` and nests DSpine fields under ``dflash_config`` with a
+    ``selected_prefix_code_bridge`` discriminator. In that layout
+    ``num_target_layers`` is the Target decoder depth, while ASpec's flat config
+    uses it as the number of captured feature layers. The bridge's injection and
+    training options are lifted into the flat ``dspine_config`` dictionary.
+    """
+    raw = dict(raw)
+    nested = raw.pop("dflash_config", None)
+    if not isinstance(nested, dict) or "selected_prefix_code_bridge" not in nested:
+        raise ValueError("Not an official DSpine draft config")
+    bridge = nested.get("selected_prefix_code_bridge") or {}
+    if not isinstance(bridge, dict):
+        raise ValueError("Official DSpine config has an invalid selected_prefix_code_bridge")
+    # ASpec trains with the reference bridge normalization constants and writes
+    # them back on export, so a different declared value would be silently
+    # rewritten. Reject it instead.
+    for key, reference in (
+        ("eps", _PUBLISHED_BRIDGE_EPS),
+        ("kappa", _PUBLISHED_BRIDGE_KAPPA),
+    ):
+        value = bridge.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"Official DSpine config has invalid selected_prefix_code_bridge.{key}={value!r}"
+            )
+        if float(value) != reference:
+            raise ValueError(
+                f"Official DSpine config has unsupported selected_prefix_code_bridge.{key}="
+                f"{value!r}; ASpec supports the reference value {reference}"
+            )
+    # ASpec only supports causal draft blocks with independent feature writes and
+    # serial last-write refinement. Reject explicit published settings that
+    # disable them instead of silently normalizing them away.
+    for key, expected in (
+        ("draft_block_causal", True),
+        ("selected_prefix_decode_mode", "serial"),
+        ("selected_prefix_feature_gt_training", True),
+        ("selected_prefix_feature_write_mode", "independent"),
+        ("selected_prefix_feature_writes", True),
+        ("selected_prefix_terminal", False),
+    ):
+        value = nested.get(key, expected)
+        if value != expected:
+            raise ValueError(f"Official DSpine config has unsupported dflash_config.{key}={value!r}")
+
+    layer_ids = nested.get("target_layer_ids", raw.get("target_layer_ids"))
+    if not isinstance(layer_ids, list) or not layer_ids:
+        raise ValueError("Official DSpine config requires target_layer_ids")
+    target_depth = raw.get("num_target_layers")
+    if isinstance(target_depth, bool) or not isinstance(target_depth, int) or target_depth < 1:
+        raise ValueError("Official DSpine config requires the Target decoder depth")
+    num_layers = raw.get("num_hidden_layers")
+    if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers < 1:
+        raise ValueError("Official DSpine config requires the Draft decoder depth")
+
+    # The published config applies the bridge write at every one-based draft
+    # layer, which is exactly what the ASpec consumer does. Reject partial lists
+    # or lists copied from the Target feature layers.
+    feature_layers = nested.get("selected_prefix_feature_layers")
+    if not isinstance(feature_layers, list) or not feature_layers:
+        raise ValueError("Official DSpine config requires selected_prefix_feature_layers")
+    expected_feature_layers = list(range(1, num_layers + 1))
+    if [int(layer) for layer in feature_layers] != expected_feature_layers:
+        raise ValueError(
+            "Official DSpine config must apply the bridge write at every draft "
+            f"layer {expected_feature_layers}, got {feature_layers!r}"
+        )
+
+    # The published refinement is an exact_sender object that carries the
+    # shortlist width; older ASpec exports used a bare True. Accept both, but
+    # reject anything that disables refinement or disagrees with the second-pass
+    # width.
+    refine = nested.get("selected_prefix_last_write_refine")
+    refine_topk = None
+    if refine is not None:
+        if refine is True:
+            pass
+        elif isinstance(refine, dict):
+            if set(refine) != {"kind", "version", "head_topk", "weight"}:
+                raise ValueError(
+                    "Official DSpine config has unexpected "
+                    f"selected_prefix_last_write_refine keys: {sorted(refine)}"
+                )
+            if refine["kind"] != "exact_sender":
+                raise ValueError("Official DSpine config requires kind=exact_sender")
+            if int(refine["version"]) != 1:
+                raise ValueError("Official DSpine config has an unsupported refine version")
+            if float(refine["weight"]) <= 0:
+                raise ValueError("Official DSpine config disables last-write refinement")
+            refine_topk = int(refine["head_topk"])
+        else:
+            raise ValueError(
+                "Official DSpine config has unsupported "
+                f"selected_prefix_last_write_refine={refine!r}"
+            )
+
+    second = raw.get("code_bridge_second_pass")
+    second_topk = None
+    if second is not None:
+        if not isinstance(second, dict):
+            raise ValueError("Official DSpine config has an invalid code_bridge_second_pass")
+        if not set(second) <= {"mode", "first_exact", "head_topk"}:
+            raise ValueError(
+                "Official DSpine config has unexpected code_bridge_second_pass keys"
+            )
+        if second.get("mode") != "serial_table":
+            raise ValueError("Official DSpine config supports serial_table second pass only")
+        if int(second.get("first_exact", -1)) != num_layers - 1:
+            raise ValueError("Official DSpine config must redo the last draft layer only")
+        second_topk = int(second["head_topk"])
+
+    bridge_topk = int(bridge["head_topk"]) if "head_topk" in bridge else None
+    widths = {width for width in (bridge_topk, refine_topk, second_topk) if width is not None}
+    if len(widths) > 1:
+        raise ValueError(
+            f"Official DSpine config has inconsistent shortlist widths: {sorted(widths)}"
+        )
+
+    # The published teacher schedule drives the training-time correct-predecessor
+    # replacement; map it onto the equivalent ASpec replacement options instead
+    # of silently falling back to ASpec defaults.
+    teacher_options = {}
+    teacher = nested.get("selected_prefix_feature_teacher_schedule")
+    if teacher is not None:
+        if not isinstance(teacher, dict):
+            raise ValueError(
+                "Official DSpine config has an invalid "
+                "selected_prefix_feature_teacher_schedule"
+            )
+        if teacher.get("kind") != "block_bernoulli":
+            raise ValueError(
+                "Official DSpine config has unsupported "
+                f"selected_prefix_feature_teacher_schedule.kind={teacher.get('kind')!r}"
+            )
+        for published, canonical in (
+            ("peak_probability", "replacement_probability"),
+            ("hold_fraction", "replacement_hold_ratio"),
+            ("zero_fraction", "replacement_end_ratio"),
+        ):
+            value = teacher.get(published)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    "Official DSpine config has invalid "
+                    f"selected_prefix_feature_teacher_schedule.{published}={value!r}"
+                )
+            teacher_options[canonical] = float(value)
+    teacher_layers = nested.get("selected_prefix_feature_teacher_layers")
+    if teacher_layers is not None:
+        if not isinstance(teacher_layers, list):
+            raise ValueError(
+                "Official DSpine config requires selected_prefix_feature_teacher_layers"
+            )
+        try:
+            parsed_layers = [int(layer) for layer in teacher_layers]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Official DSpine config has invalid selected_prefix_feature_teacher_layers"
+            ) from exc
+        if parsed_layers != list(range(1, len(parsed_layers) + 1)):
+            raise ValueError(
+                "Official DSpine config supports contiguous one-based teacher layers "
+                f"starting at 1, got {teacher_layers!r}"
+            )
+        teacher_options["replacement_layers"] = len(parsed_layers)
+
+    raw["architectures"] = ["DSpineDraftModel"]
+    raw["model_type"] = "dspine"
+    raw["is_causal"] = True
+    raw["block_size"] = nested.get("draft_block_size", raw.get("block_size", 16))
+    raw["block_size"] = nested.get("draft_block_size", raw.get("block_size", 16))
+    for key in ("mask_token_id", "target_layer_ids", "target_hidden_size"):
+        value = nested.get(key, raw.get(key))
+        if value is not None:
+            raw[key] = value
+    raw["target_layer_ids"] = layer_ids
+    raw["num_target_layers"] = len(layer_ids)
+    raw["target_num_hidden_layers"] = target_depth
+
+    options = dict(raw.get("dspine_config") or {})
+    option_keys = (
+        "transfer_rank",
+        "message_size",
+        "top_k",
+        "ce_weight",
+        "alignment_weight",
+        "alignment_warmup_steps",
+        "replacement_layers",
+        "replacement_probability",
+        "replacement_hold_ratio",
+        "replacement_end_ratio",
+        "candidate_mass_threshold",
+    )
+    # Resolve nested aliases first, then canonical nested keys. Both forms must
+    # override a flat fallback the same way. In the published bridge ``code_size``
+    # is the token-code width (``transfer_rank``) and ``rank`` is the projected
+    # message width (``message_size``); they are different dimensions.
+    for alias, key in (
+        ("code_size", "transfer_rank"),
+        ("rank", "message_size"),
+        ("head_topk", "top_k"),
+    ):
+        if alias in bridge:
+            options[key] = bridge[alias]
+    for key in option_keys:
+        if key in bridge:
+            options[key] = bridge[key]
+        elif key in nested:
+            options[key] = nested[key]
+    if widths:
+        options["top_k"] = widths.pop()
+    options.update(teacher_options)
+    raw["dspine_config"] = options
+    raw.pop("auto_map", None)
+    raw.pop("max_window_layers", None)
+    return raw
+
+
+def official_dspine_config(raw: dict) -> dict:
+    """Translate ASpec's flat DSpine config into the published HF layout."""
+    from aspec.config.draft_algorithm import resolve_draft_algorithm
+
+    raw = dict(raw)
+    if resolve_draft_algorithm(raw) != "dspine":
+        raise ValueError("Not an ASpec DSpine draft config")
+    target_depth = raw.get("target_num_hidden_layers")
+    layer_ids = raw.get("target_layer_ids")
+    if isinstance(target_depth, bool) or not isinstance(target_depth, int) or target_depth < 1:
+        raise ValueError("DSpine export requires the Target decoder depth")
+    if not isinstance(layer_ids, list) or not layer_ids:
+        raise ValueError("DSpine export requires target_layer_ids")
+
+    num_layers = raw.get("num_hidden_layers")
+    if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers < 1:
+        raise ValueError("DSpine export requires the Draft decoder depth")
+
+    options = raw.get("dspine_config") or {}
+    code_size = options.get("transfer_rank")
+    message_rank = options.get("message_size")
+    top_k = options.get("top_k")
+    if isinstance(code_size, bool) or not isinstance(code_size, int) or code_size < 1:
+        raise ValueError("DSpine export requires a positive transfer_rank/code_size")
+    if isinstance(message_rank, bool) or not isinstance(message_rank, int) or message_rank < 1:
+        raise ValueError("DSpine export requires a positive message_size/rank")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("DSpine export requires a positive shortlist width")
+    if top_k < 2 or top_k > 64 or top_k & (top_k - 1):
+        raise ValueError(
+            "DSpine published export requires top_k to be a power of two in [2, 64]; "
+            "keep the wider native range with --format aspec"
+        )
+    mask_token_id = raw.get("mask_token_id")
+    if (
+        isinstance(mask_token_id, bool)
+        or not isinstance(mask_token_id, int)
+        or mask_token_id < 0
+    ):
+        raise ValueError("DSpine export requires mask_token_id")
+    head_dim = resolve_draft_head_layout(raw)["head_dim"]
+    if head_dim is None:
+        raise ValueError("DSpine export requires a resolved head_dim")
+    defaults = DSpineOptions()
+    replacement_layers = options.get("replacement_layers", defaults.replacement_layers)
+    replacement_probability = options.get(
+        "replacement_probability", defaults.replacement_probability
+    )
+    replacement_hold_ratio = options.get(
+        "replacement_hold_ratio", defaults.replacement_hold_ratio
+    )
+    replacement_end_ratio = options.get(
+        "replacement_end_ratio", defaults.replacement_end_ratio
+    )
+    if (
+        isinstance(replacement_layers, bool)
+        or not isinstance(replacement_layers, int)
+        or replacement_layers < 0
+    ):
+        raise ValueError("DSpine export requires nonnegative replacement_layers")
+    for name, value in (
+        ("replacement_probability", replacement_probability),
+        ("replacement_hold_ratio", replacement_hold_ratio),
+        ("replacement_end_ratio", replacement_end_ratio),
+    ):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError(f"DSpine export requires a finite {name}")
+
+    nested = {
+        "selected_prefix_code_bridge": {
+            "code_size": code_size,
+            "rank": message_rank,
+            "eps": _PUBLISHED_BRIDGE_EPS,
+            "kappa": _PUBLISHED_BRIDGE_KAPPA,
+        },
+        "draft_block_size": raw.get("block_size", 16),
+        "draft_block_causal": True,
+        "selected_prefix_decode_mode": "serial",
+        "selected_prefix_feature_gt_training": True,
+        "selected_prefix_feature_layers": list(range(1, num_layers + 1)),
+        "selected_prefix_feature_teacher_layers": list(range(1, replacement_layers + 1)),
+        "selected_prefix_feature_teacher_schedule": {
+            "kind": "block_bernoulli",
+            "peak_probability": float(replacement_probability),
+            "hold_fraction": float(replacement_hold_ratio),
+            "zero_fraction": float(replacement_end_ratio),
+        },
+        "selected_prefix_feature_write_mode": "independent",
+        "selected_prefix_feature_writes": True,
+        "selected_prefix_last_write_refine": {
+            "kind": "exact_sender",
+            "version": 1,
+            "head_topk": top_k,
+            "weight": 1.0,
+        },
+        "selected_prefix_terminal": False,
+        "target_layer_ids": list(layer_ids),
+        "mask_token_id": mask_token_id,
+    }
+    raw["architectures"] = ["DFlashDraftModel"]
+    raw["model_type"] = "qwen3"
+    raw["num_target_layers"] = target_depth
+    raw["head_dim"] = head_dim
+    raw["dflash_config"] = nested
+    raw.pop("auto_map", None)
+    return raw
 
 
 class DSpineOutput(NamedTuple):
