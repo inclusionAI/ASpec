@@ -96,9 +96,9 @@ Overlapping blocks can predict the same Target position many times. On the
 SM90 tiled L1 path, when the padded context has fewer rows than the proposals,
 DSpine projects frozen Target states once per context position. Both L1 and
 refinement look up the original teacher row, including the batch offset.
-The FP32 teacher probabilities then have context length. The comparison above
-predates this optimization. Longer contexts, trainable teacher inputs and the
-PyTorch reference retain the gather-before-projection path.
+The comparison above predates this optimization. Longer contexts, trainable
+teacher inputs, mixed input dtypes and the PyTorch reference retain the
+gather-before-projection path.
 
 ## Recipe and held-out observations
 

@@ -106,22 +106,20 @@ class DSpineModel(DFlashModel):
         batch, context, hidden = last_hidden_states.shape
         if (
             self._reuse_context_teacher_projection
-            and batch * context < target_indices.numel()
+            and 0 < batch * context < target_indices.numel()
             and not last_hidden_states.requires_grad
             and not lm_head_weight.requires_grad
+            and last_hidden_states.device == lm_head_weight.device == draft_logits.device
+            and last_hidden_states.dtype == lm_head_weight.dtype == draft_logits.dtype
             and supports_sm90_tiled_l1(draft_logits)
         ):
+            # The same frozen head produces a contiguous table with the Draft
+            # vocabulary. Check eligibility before allocating any teacher logits.
             table = F.linear(last_hidden_states.reshape(-1, hidden), lm_head_weight)
-            vocab = draft_logits.shape[-1]
-            if use_sm90_tiled_l1(
-                draft_logits.view(batch, -1, vocab), table.view(batch, context, vocab), True
-            ):
-                # Flatten batch and context together. The row IDs also index
-                # the shortlist, so equal positions in two samples cannot mix.
-                offsets = torch.arange(batch, device=table.device) * context
-                rows = target_indices.long() + offsets[:, None, None]
-                return table, rows.reshape(-1).contiguous()
-            del table
+            # Flatten batch and context together for both L1 and the shortlist.
+            offsets = torch.arange(batch, device=table.device) * context
+            rows = target_indices + offsets[:, None, None]
+            return table, rows.reshape(-1).contiguous()
 
         aligned = torch.gather(
             last_hidden_states, 1,

@@ -33,7 +33,7 @@ def supports_sm90_tiled_l1(logits: torch.Tensor) -> bool:
         and logits.is_cuda
         and logits.dtype == torch.bfloat16
         and logits.numel() > 0
-        and logits.ndim > 0
+        and len(logits.shape) > 0
         and logits.shape[-1] > 4096
         and logits.is_contiguous()
         and torch.cuda.get_device_capability(logits.device) == (9, 0)

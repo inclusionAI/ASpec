@@ -171,6 +171,38 @@ def test_backbone_wrong_but_refinement_right_on_same_row(monkeypatch):
     assert float(refined_num / refined_den) == 1.0
 
 
+@pytest.mark.parametrize("case", ["indexed", "mixed_dtype", "trainable", "long_context"])
+def test_teacher_projection_selects_rows_before_allocating_logits(monkeypatch, case):
+    import aspec.models.dspine as dspine
+
+    model = make_model()
+    context = 5 if case == "long_context" else 2
+    states = torch.randn(2, context, 16, requires_grad=case == "trainable")
+    head = torch.randn(32, 16)
+    indices = torch.tensor([[[0, 1, 0]], [[1, 0, 1]]])
+    draft = torch.empty(2, 3, 32, dtype=torch.bfloat16 if case == "mixed_dtype" else torch.float32)
+    linear = dspine.F.linear
+    projections = []
+
+    def capture(x, weight):
+        projections.append(x.numel() // x.shape[-1])
+        return linear(x, weight)
+
+    # Exercise both layouts on CPU without launching the CUDA loss kernel.
+    monkeypatch.setattr(dspine, "supports_sm90_tiled_l1", lambda logits: True)
+    monkeypatch.setattr(dspine.F, "linear", capture)
+    logits, rows = model._project_teacher(states, head, indices, draft)
+    if case == "indexed":
+        assert projections == [4]
+        torch.testing.assert_close(rows, torch.tensor([0, 1, 0, 3, 2, 3]))
+        logits = logits[rows].view_as(draft)
+    else:
+        assert projections == [6]
+        assert rows is None
+    expected = linear(states[torch.arange(2)[:, None], indices[:, 0]], head)
+    torch.testing.assert_close(logits, expected)
+
+
 def test_transfer_space_codes_are_normalized_and_readouts_use_pca():
     model = make_model()
     head = torch.randn(32, 16)
