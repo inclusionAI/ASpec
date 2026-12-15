@@ -50,8 +50,9 @@ SDPA/FA4/cuDNN training and whole-model compile fail closed at Plan time.
 
 The normal training sampler draws the full configured anchor budget. After
 sampling, DSpine trims the unused suffix to the largest number of kept anchors
-in any row, rounded up to 64 slots and capped by the original budget. One
-device scalar determines the width for the whole microbatch. Empty batches
+in any row, rounded up to 64 slots and capped by the original budget. Each
+bucketed forward reads one device scalar to choose the microbatch width,
+including during the alignment prepass and replay. Empty batches
 retain one masked bucket and still participate in backward and normalization.
 Evaluation and explicitly injected anchor layouts keep their original widths.
 

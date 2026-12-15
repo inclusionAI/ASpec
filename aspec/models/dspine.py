@@ -188,14 +188,20 @@ class DSpineModel(DFlashModel):
             attention_mask=attention_mask,
         )
         sampled_shape = anchors.shape
-        # The native sampler puts all kept anchors first. Injected layouts can
-        # contain holes and must retain their caller-provided slot identities.
+        # Only the padded sampler guarantees a single kept prefix per row.
+        # Injected and per-document layouts can have holes between valid blocks.
         bucket = self._anchor_bucket_size
-        if self.training and injected_anchors is None and sampled_shape[1] > bucket:
+        if (
+            self.training
+            and injected_anchors is None
+            and packed_document_lengths is None
+            and sampled_shape[1] > bucket
+        ):
             # One shape read per batch. Even an empty rank runs the backbone
             # with masked blocks so that gradient collectives stay aligned.
             used = int(keep.sum(dim=1).amax().item())
-            width = max(1, (used + bucket - 1) // bucket) * bucket
+            rounded = max(1, (used + bucket - 1) // bucket) * bucket
+            width = min(rounded, sampled_shape[1])
             anchors = anchors[:, :width]
             keep = keep[:, :width]
         n_blocks = anchors.shape[1]

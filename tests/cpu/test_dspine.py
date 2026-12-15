@@ -530,7 +530,7 @@ def test_bucket_preserves_replacement_draws_loss_and_gradients():
     torch.testing.assert_close(gradients, reference, rtol=1e-4, atol=1e-5)
 
 
-def test_anchor_buckets_leave_eval_and_injected_holes_intact():
+def test_anchor_buckets_preserve_eval_and_non_prefix_layouts(monkeypatch):
     model = make_model()
     model.num_anchors = 128
     data = make_inputs()
@@ -546,7 +546,13 @@ def test_anchor_buckets_leave_eval_and_injected_holes_intact():
     result = model(**data, injected_anchors=anchors, injected_keep_mask=keep)
     assert result[4][1] == 1
     model.eval()(**data)
-    assert seen == [128, 128]
+
+    # Simulate a future per-document sampler past today's packed-input rejection.
+    monkeypatch.setattr(model, "_prepare_draft_prefix", lambda *args: None)
+    monkeypatch.setattr(model, "_sample_anchor_positions", lambda *args, **kw: (anchors, keep))
+    result = model.train()(**data, packed_document_lengths=(6, 6))
+    assert result[4][1] == 1
+    assert seen == [128, 128, 128]
 
 
 def test_adjacent_injection_uses_current_replacement_layer_count():
@@ -712,3 +718,5 @@ def test_packed_inputs_are_rejected_before_backbone():
     inputs = make_inputs()
     with pytest.raises(NotImplementedError, match="padded, non-packed"):
         model(**inputs, ctx_doc_ids=torch.zeros_like(inputs["input_ids"]))
+    with pytest.raises(NotImplementedError, match="padded, non-packed"):
+        model(**inputs, packed_document_lengths=(6, 6))
