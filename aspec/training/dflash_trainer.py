@@ -425,7 +425,7 @@ class DFlashTrainer(Trainer):
     # ------------------------------------------------------------------
 
     def _forward(
-        self, batch: dict, *, anchor_seed: Optional[int] = None
+        self, batch: dict, *, anchor_seed: Optional[int] = None, **extra_kwargs
     ) -> Tuple[
         torch.Tensor,
         torch.Tensor,
@@ -434,10 +434,7 @@ class DFlashTrainer(Trainer):
         torch.Tensor,
         dict,
         Tuple[torch.Tensor, torch.Tensor],
-    ]:
-        return self.model(**self._model_inputs(batch, anchor_seed=anchor_seed))
-
-    def _model_inputs(self, batch: dict, *, anchor_seed: Optional[int] = None) -> dict:
+    ] | tuple[torch.Tensor, torch.Tensor]:
         device = torch.device("cuda")
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         hidden_states = batch["hidden_states"].to(device, non_blocking=True)
@@ -485,7 +482,7 @@ class DFlashTrainer(Trainer):
 
         model_kwargs = self._model_forward_kwargs()
 
-        return dict(
+        return self.model(
             input_ids=input_ids,
             hidden_states_list=hidden_states,
             loss_mask=loss_mask,
@@ -499,6 +496,7 @@ class DFlashTrainer(Trainer):
             attention_mask=attention_mask,
             **prefix_kwargs,
             **model_kwargs,
+            **extra_kwargs,
         )
 
     def _model_forward_kwargs(self) -> dict:

@@ -115,8 +115,8 @@ class DSpineTrainer(DFlashTrainer):
     def _forward(self, batch, *, anchor_seed=None, alignment_prepass=False):
         if self._transfer_masters_synced is None:
             self._transfer_masters_synced = bool(self.draft_model.transfer_ready)
-        result = self.model(
-            **self._model_inputs(batch, anchor_seed=anchor_seed),
+        result = super()._forward(
+            batch, anchor_seed=anchor_seed,
             alignment_prepass=alignment_prepass,
         )
         if not self._transfer_masters_synced and bool(self.draft_model.transfer_ready):
