@@ -538,6 +538,88 @@ def test_cudnn_mask_broadcasts_two_rows_and_anchors_with_padding():
     assert _cudnn_visible(mask.mask_func, 1, 0, 2, query_length)
 
 
+@pytest.mark.parametrize("valid,width", [(0, 64), (1, 64), (64, 64), (65, 128), (129, 130)])
+def test_training_buckets_only_masked_anchor_suffixes(valid, width):
+    model = make_model(make_config(max_position_embeddings=1024))
+    model.num_anchors = 130
+    data = make_inputs(length=140, batch=2)
+    data["loss_mask"].zero_()
+    data["loss_mask"][1, :valid + 1] = 1
+    seen = []
+    model.draft_model.register_forward_pre_hook(
+        lambda module, args, kw: seen.append(kw["block_token_ids"].shape),
+        with_kwargs=True,
+    )
+    result = model(**data)
+    assert seen == [(2, width, 4)]
+    assert result[4][1] == valid
+    assert result[-1][1] == 2
+    if not valid:
+        assert result[0] == 0
+        result[0].backward()
+        assert all(
+            p.grad is not None and torch.count_nonzero(p.grad) == 0
+            for p in model.parameters() if p.requires_grad
+        )
+
+
+def test_bucket_preserves_replacement_draws_loss_and_gradients():
+    model = make_model(make_config(dspine_config={
+        "transfer_rank": 8, "top_k": 4, "replacement_probability": 0.5,
+    }))
+    model.num_anchors = 128
+    _randomize_injection(model.draft_model.injection)
+    data = make_inputs(length=48, batch=2)
+    data["loss_mask"][0, :15] = 0
+    data["attention_mask"] = torch.ones_like(data["loss_mask"])
+    data["attention_mask"][1, 35:] = 0
+    model.draft_model.initialize_transfer_space(data["lm_head_weight"])
+    params = [p for p in model.parameters() if p.requires_grad]
+    draws = []
+    model.draft_model.register_forward_pre_hook(
+        lambda module, args, kw: draws.append(kw["replace_mask"]), with_kwargs=True
+    )
+
+    def run(bucket):
+        model._anchor_bucket_size = bucket
+        torch.manual_seed(23)
+        out = model(**data, global_step=1, total_steps=100)
+        return out, torch.autograd.grad(out[0], params), torch.get_rng_state()
+
+    compact, gradients, rng = run(64)
+    full, reference, expected_rng = run(128)
+    assert draws[0].shape == (2, 64)
+    assert torch.equal(draws[0], draws[1][:, :64])
+    assert torch.equal(rng, expected_rng)
+    torch.testing.assert_close(compact, full, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gradients, reference, rtol=1e-4, atol=1e-5)
+
+
+def test_anchor_buckets_preserve_eval_and_non_prefix_layouts(monkeypatch):
+    model = make_model()
+    model.num_anchors = 128
+    data = make_inputs()
+    anchors = torch.zeros(1, 128, dtype=torch.long)
+    keep = torch.zeros_like(anchors, dtype=torch.bool)
+    anchors[0, -1] = 2
+    keep[0, -1] = True
+    seen = []
+    model.draft_model.register_forward_pre_hook(
+        lambda module, args, kw: seen.append(kw["block_token_ids"].shape[1]),
+        with_kwargs=True,
+    )
+    result = model(**data, injected_anchors=anchors, injected_keep_mask=keep)
+    assert result[4][1] == 1
+    model.eval()(**data)
+
+    # Simulate a future per-document sampler past today's packed-input rejection.
+    monkeypatch.setattr(model, "_prepare_draft_prefix", lambda *args: None)
+    monkeypatch.setattr(model, "_sample_anchor_positions", lambda *args, **kw: (anchors, keep))
+    result = model.train()(**data, packed_document_lengths=(6, 6))
+    assert result[4][1] == 1
+    assert seen == [128, 128, 128]
+
+
 def test_adjacent_injection_uses_current_replacement_layer_count():
     options = DSpineOptions(
         transfer_rank=8, message_size=8, top_k=4,
@@ -739,3 +821,5 @@ def test_packed_inputs_are_rejected_before_backbone():
     inputs = make_inputs()
     with pytest.raises(NotImplementedError, match="padded, non-packed"):
         model(**inputs, ctx_doc_ids=torch.zeros_like(inputs["input_ids"]))
+    with pytest.raises(NotImplementedError, match="padded, non-packed"):
+        model(**inputs, packed_document_lengths=(6, 6))

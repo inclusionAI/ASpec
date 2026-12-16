@@ -67,6 +67,8 @@ class DSpineModel(DFlashModel):
     """Block-parallel DFlash backbone with adjacent injection and refinement."""
 
     _materialize_cpu_block_mask = True
+    # Limit FlexAttention shape variants while skipping unused query blocks.
+    _anchor_bucket_size = 64
 
     @property
     def uses_target_hidden_states(self) -> bool:
@@ -215,6 +217,23 @@ class DSpineModel(DFlashModel):
             packed_document_lengths=packed_document_lengths,
             attention_mask=attention_mask,
         )
+        sampled_shape = anchors.shape
+        # Only the padded sampler guarantees a single kept prefix per row.
+        # Injected and per-document layouts can have holes between valid blocks.
+        bucket = self._anchor_bucket_size
+        if (
+            self.training
+            and injected_anchors is None
+            and packed_document_lengths is None
+            and sampled_shape[1] > bucket
+        ):
+            # One shape read per batch. Even an empty rank runs the backbone
+            # with masked blocks so that gradient collectives stay aligned.
+            used = int(keep.sum(dim=1).amax().item())
+            rounded = max(1, (used + bucket - 1) // bucket) * bucket
+            width = min(rounded, sampled_shape[1])
+            anchors = anchors[:, :width]
+            keep = keep[:, :width]
         n_blocks = anchors.shape[1]
         offsets = torch.arange(self.block_size, device=device).view(1, 1, -1)
         label_indices = anchors.unsqueeze(-1) + offsets
@@ -261,9 +280,9 @@ class DSpineModel(DFlashModel):
         )
         replace = None
         if self.training and replacement_probability > 0:
-            replace = (
-                torch.rand(anchors.shape, device=device) < replacement_probability
-            ) & keep
+            # Preserve per-row draws and the RNG state of subsequent batches.
+            draws = torch.rand(sampled_shape, device=device)
+            replace = (draws[:, :n_blocks] < replacement_probability) & keep
         output = self.draft_model(
             context_feature=context_feature,
             draft_position_ids=draft_pos,
