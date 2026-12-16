@@ -189,10 +189,13 @@ class DSpineModel(DFlashModel):
         global_step: int = 0,
         total_steps: int | None = None,
         alignment_ce: Optional[torch.Tensor] = None,
+        alignment_prepass: bool = False,
     ) -> Tuple[
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         dict, Tuple[torch.Tensor, torch.Tensor],
-    ]:
+    ] | tuple[torch.Tensor, torch.Tensor]:
+        if alignment_prepass and torch.is_grad_enabled():
+            raise ValueError("DSpine alignment prepass requires no_grad")
         if last_hidden_states is None:
             raise ValueError(
                 "DSpine requires Target last_hidden_states for its teacher distribution"
@@ -289,6 +292,10 @@ class DSpineModel(DFlashModel):
         flat_weights = proposal_weights.reshape(-1)
         token_denominator = flat_weights.sum()
         ce = (ce_per_token * proposal_weights).sum()
+        if alignment_prepass:
+            # The trainer pools these two scalars over the entire DP/GAS window.
+            # Both anchor selection and predecessor replacement have run already.
+            return ce, token_denominator
 
         target_indices = (safe_indices[..., 1:] - 1).clamp_min(0)
         teacher_logits, teacher_rows = self._project_teacher(

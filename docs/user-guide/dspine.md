@@ -163,9 +163,12 @@ The objective follows SpecForge #1038:
 - backbone and refinement terms are finalized per microbatch; refinement CE/L1
   use microbatch-wide eligible means and are not pooled across microbatches;
 - one detached backbone-CE coefficient (`alignment_ce`) is shared by every
-  microbatch in an optimizer window. The trainer runs a no-grad prepass over the
-  window, pools `sum(backbone_ce) / sum(token_weight)`, restores the CPU/CUDA RNG
-  state, then replays the same microbatches with gradients;
+  microbatch in an optimizer window. The no-grad prepass runs the full Draft
+  backbone and vocabulary projection, then stops after weighted backbone CE.
+  It skips teacher projection, L1, refinement, alignment loss and metrics.
+  The trainer pools `sum(backbone_ce) / sum(token_weight)`, restores
+  CPU/CUDA RNG state, then replays the same microbatches with gradients.
+  Evaluation still computes the complete objective.
 - the replay sums microbatch numerators and divides by the total sequence count,
   matching the DFlash accumulation contract.
 

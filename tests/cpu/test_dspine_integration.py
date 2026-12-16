@@ -222,32 +222,30 @@ def test_trainer_constructor_propagates_dspine_objective(monkeypatch):
 def test_alignment_prepass_pools_window_and_restores_rng(monkeypatch):
     trainer = _mount_trainer(monkeypatch, _trainer_args())
     trainer.draft_model = SimpleNamespace(
-        config=SimpleNamespace(dspine_config={"alignment_weight": 0.5})
+        config=SimpleNamespace(dspine_config={"alignment_weight": 0.5}),
+        transfer_ready=True,
     )
     ce_values = iter([2.0, 3.0])
     denominators = iter([4.0, 6.0])
     calls = []
 
-    def fake_forward(batch, *, anchor_seed=None):
-        calls.append((torch.is_grad_enabled(), anchor_seed))
+    def fake_forward(self, batch, *, anchor_seed=None, alignment_prepass=False):
+        calls.append((batch["row"], torch.is_grad_enabled(), anchor_seed, alignment_prepass))
+        if not alignment_prepass:
+            return
         torch.rand(1)
-        return (
-            None, None, None, None, None,
-            {"dspine/backbone_ce": (
-                torch.tensor(next(ce_values)),
-                torch.tensor(next(denominators)),
-            )},
-            None,
-        )
+        return torch.tensor(next(ce_values)), torch.tensor(next(denominators))
 
-    trainer._forward = fake_forward
+    monkeypatch.setattr(DFlashTrainer, "_forward", fake_forward)
     batches = [{"row": 0}, {"row": 1}]
     torch.manual_seed(7)
     before = torch.get_rng_state().clone()
     prepared = trainer._prepare_train_window(iter(batches), step=5, num_batches=2)
     assert prepared == batches
     torch.testing.assert_close(torch.get_rng_state(), before)
-    assert all(not grad for grad, _ in calls)
+    assert calls == [(0, False, None, True), (1, False, None, True)]
+    trainer._forward(batches[0], anchor_seed=17)
+    assert calls[-1] == (0, True, 17, False)
     torch.testing.assert_close(
         trainer._window_alignment_ce, torch.tensor((2.0 + 3.0) / (4.0 + 6.0))
     )

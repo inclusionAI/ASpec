@@ -649,6 +649,44 @@ def test_refinement_backward_stays_finite_for_tiny_eligible_weight():
     assert torch.isfinite(scores.grad).all()
 
 
+@pytest.mark.parametrize("empty", [False, True])
+def test_alignment_prepass_stops_at_ce_and_preserves_rng(monkeypatch, empty):
+    model = make_model(make_config(dspine_config={
+        "transfer_rank": 8, "top_k": 4, "replacement_probability": 0.5,
+    }))
+    _randomize_injection(model.draft_model.injection)
+    data = make_inputs(batch=2)
+    if empty:
+        data["loss_mask"].zero_()
+    model.draft_model.initialize_transfer_space(data["lm_head_weight"])
+    data.update(global_step=1, total_steps=100)
+    with pytest.raises(ValueError, match="no_grad"):
+        model(**data, alignment_prepass=True)
+
+    projections = []
+    linear = torch.nn.functional.linear
+
+    def track(x, weight, bias=None):
+        if weight is data["lm_head_weight"]:
+            projections.append(x.shape)
+        return linear(x, weight, bias)
+
+    torch.manual_seed(17)
+    before = torch.get_rng_state()
+    with torch.no_grad(), monkeypatch.context() as mp:
+        mp.setattr(torch.nn.functional, "linear", track)
+        mp.setattr(model.draft_model, "refine", lambda *_: pytest.fail("ran refinement"))
+        pair = model(**data, alignment_prepass=True)
+    assert len(projections) == 1
+    after = torch.get_rng_state()
+    torch.set_rng_state(before)
+    full = model(**data)
+    assert torch.equal(after, torch.get_rng_state())
+    torch.testing.assert_close(pair, full[5]["dspine/backbone_ce"], rtol=0, atol=0)
+    with torch.no_grad():
+        assert len(model.eval()(**data)) == 7
+
+
 def test_alignment_coefficient_is_additive_across_microbatches():
     model = make_model()
     inputs = make_inputs(batch=2)

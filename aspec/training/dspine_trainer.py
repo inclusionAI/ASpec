@@ -112,10 +112,13 @@ class DSpineTrainer(DFlashTrainer):
                 if master is not None:
                     master.copy_(readout.weight.detach().float())
 
-    def _forward(self, batch, *, anchor_seed=None):
+    def _forward(self, batch, *, anchor_seed=None, alignment_prepass=False):
         if self._transfer_masters_synced is None:
             self._transfer_masters_synced = bool(self.draft_model.transfer_ready)
-        result = super()._forward(batch, anchor_seed=anchor_seed)
+        result = super()._forward(
+            batch, anchor_seed=anchor_seed,
+            alignment_prepass=alignment_prepass,
+        )
         if not self._transfer_masters_synced and bool(self.draft_model.transfer_ready):
             # Fallback for callers that construct the trainer without
             # init_model(); normal training initializes before the first
@@ -260,12 +263,10 @@ class DSpineTrainer(DFlashTrainer):
         try:
             with torch.no_grad():
                 for batch_idx, batch in enumerate(batches):
-                    result = self._forward(
-                        batch, anchor_seed=self._prepass_anchor_seed(step, batch_idx)
+                    ce, denominator = self._forward(
+                        batch, anchor_seed=self._prepass_anchor_seed(step, batch_idx),
+                        alignment_prepass=True,
                     )
-                    ce, denominator = result[5]["dspine/backbone_ce"]
-                    ce = ce.detach()
-                    denominator = denominator.detach()
                     ce_sum = ce if ce_sum is None else ce_sum + ce
                     denominator_sum = (
                         denominator
