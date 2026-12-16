@@ -103,6 +103,39 @@ def test_forward_initializes_transfer_space_and_backpropagates():
     assert gradients and all(g is not None and torch.isfinite(g).all() for g in gradients)
 
 
+def test_draft_projection_packs_proposals_across_blocks(monkeypatch):
+    model = make_model()
+    inputs = make_inputs(batch=2)
+    inputs["injected_anchors"] = torch.tensor([[1, 4], [3, 6]])
+    inputs["injected_keep_mask"] = torch.ones(2, 2, dtype=torch.bool)
+    head = inputs["lm_head_weight"]
+    model.draft_model.initialize_transfer_space(head)
+    captured = []
+    linear = torch.nn.functional.linear
+
+    def capture(x, weight, bias=None):
+        if weight is head and not captured:
+            captured.append(x)
+        return linear(x, weight, bias)
+
+    monkeypatch.setattr(torch.nn.functional, "linear", capture)
+    outputs = []
+    hook = model.draft_model.register_forward_hook(
+        lambda module, args, output: outputs.append(output.hidden_states)
+    )
+    try:
+        loss = model(**inputs)[0]
+    finally:
+        hook.remove()
+    assert captured[0].is_contiguous()
+    torch.testing.assert_close(
+        captured[0].view(2, 2, 3, 16), outputs[0][:, :, 1:], rtol=0, atol=0
+    )
+    grad, = torch.autograd.grad(loss, outputs[0])
+    assert torch.count_nonzero(grad[:, :, 0]) == 0
+    assert (grad[:, :, 1:].norm(dim=-1) > 0).all()
+
+
 def test_held_out_accuracy_uses_unclamped_support():
     torch.manual_seed(4)
     model = make_model()

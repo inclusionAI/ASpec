@@ -278,7 +278,9 @@ class DSpineModel(DFlashModel):
         hidden = output.hidden_states[..., 1:, :].reshape(
             -1, self.block_size - 1, output.hidden_states.shape[-1]
         )
-        draft_logits = F.linear(hidden, lm_head_weight)
+        # Removing each anchor leaves a one-row gap between blocks. Pack the
+        # proposals so linear can use one GEMM instead of a batch of tiny GEMMs.
+        draft_logits = F.linear(hidden.contiguous(), lm_head_weight)
         ce_per_token = F.cross_entropy(
             draft_logits.reshape(-1, draft_logits.shape[-1]),
             proposal_labels.reshape(-1),
