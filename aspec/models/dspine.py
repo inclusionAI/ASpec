@@ -19,7 +19,7 @@ from aspec.models.dflash import (
     _create_dflash_mask_mod,
 )
 from aspec.models.ops.flex_attention import compile_friendly_create_block_mask
-from aspec.models.ops.loss import use_sm90_tiled_l1
+from aspec.models.ops.loss import supports_sm90_tiled_l1, use_sm90_tiled_l1
 
 
 def refinement_loss(
@@ -99,6 +99,33 @@ class DSpineModel(DFlashModel):
                 "ce_loss_alpha=1 and l1_loss_alpha=0"
             )
         self.l1_loss_backend = "torch"
+        self._reuse_context_teacher_projection = True
+
+    def _project_teacher(self, last_hidden_states, lm_head_weight, target_indices, draft_logits):
+        """Use the DSpark indexed L1 path when projecting the context saves rows."""
+        batch, context, hidden = last_hidden_states.shape
+        if (
+            self._reuse_context_teacher_projection
+            and 0 < batch * context < target_indices.numel()
+            and not last_hidden_states.requires_grad
+            and not lm_head_weight.requires_grad
+            and last_hidden_states.device == lm_head_weight.device == draft_logits.device
+            and last_hidden_states.dtype == lm_head_weight.dtype == draft_logits.dtype
+            and supports_sm90_tiled_l1(draft_logits)
+        ):
+            # The same frozen head produces a contiguous table with the Draft
+            # vocabulary. Check eligibility before allocating any teacher logits.
+            table = F.linear(last_hidden_states.reshape(-1, hidden), lm_head_weight)
+            # Flatten batch and context together for both L1 and the shortlist.
+            offsets = torch.arange(batch, device=table.device) * context
+            rows = target_indices + offsets[:, None, None]
+            return table, rows.reshape(-1).contiguous()
+
+        aligned = torch.gather(
+            last_hidden_states, 1,
+            target_indices.reshape(batch, -1, 1).expand(-1, -1, hidden),
+        ).reshape(*draft_logits.shape[:-1], hidden)
+        return F.linear(aligned, lm_head_weight), None
 
     def _prepare_draft_prefix(
         self, input_ids, last_hidden_states, attention_mask, draft_prefix,
@@ -262,22 +289,20 @@ class DSpineModel(DFlashModel):
         ce = (ce_per_token * proposal_weights).sum()
 
         target_indices = (safe_indices[..., 1:] - 1).clamp_min(0)
-        teacher_hidden = torch.gather(
-            last_hidden_states, 1,
-            target_indices.reshape(bsz, -1, 1).expand(
-                -1, -1, last_hidden_states.shape[-1]
-            ),
-        ).reshape(-1, self.block_size - 1, last_hidden_states.shape[-1])
-        teacher_logits = F.linear(teacher_hidden, lm_head_weight)
+        teacher_logits, teacher_rows = self._project_teacher(
+            last_hidden_states, lm_head_weight, target_indices, draft_logits
+        )
         # teacher_probs is still needed for the refinement candidate mass; the
         # tiled L1 path avoids materializing draft_probs and its backward.
         teacher_probs = torch.softmax(teacher_logits.float(), dim=-1)
-        if use_sm90_tiled_l1(draft_logits, teacher_logits):
+        if teacher_rows is not None or use_sm90_tiled_l1(draft_logits, teacher_logits):
             # Keep the Triton-dependent import out of CPU-only installs, as
             # DSpark does; the fallback must import and run without Triton.
             from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
 
-            l1_per_token = tiled_l1_from_logits(draft_logits, teacher_logits)
+            l1_per_token = tiled_l1_from_logits(
+                draft_logits, teacher_logits, target_indices=teacher_rows
+            )
             self.l1_loss_backend = "tiled_fp32"
         else:
             draft_probs = torch.softmax(draft_logits.float(), dim=-1)
@@ -298,8 +323,13 @@ class DSpineModel(DFlashModel):
         scores = torch.einsum(
             "...h,...kh->...k", refined, candidate_embeds
         ).float()
-        target_candidates = teacher_probs.gather(-1, candidates)
-        teacher_candidate_logits = teacher_logits.gather(-1, candidates)
+        if teacher_rows is None:
+            target_candidates = teacher_probs.gather(-1, candidates)
+            teacher_candidate_logits = teacher_logits.gather(-1, candidates)
+        else:
+            rows = teacher_rows.view(*proposal_labels.shape, 1)
+            target_candidates = teacher_probs[rows, candidates]
+            teacher_candidate_logits = teacher_logits[rows, candidates]
         (
             refinement, ref_ce_sum, ref_l1_sum, ref_ce_mass, ref_l1_mass,
             ref_ce_mean, ref_l1_mean,

@@ -90,6 +90,16 @@ loss matched exactly and the full parameter-gradient relative L2 delta was
 `1.3e-4`. `teacher_probs` is still materialized for the refinement candidate
 mass in both cells, so this gain is smaller than the isolated L1-cell table.
 
+### Teacher projection reuse
+
+Overlapping blocks can predict the same Target position many times. On the
+SM90 tiled L1 path, when the padded context has fewer rows than the proposals,
+DSpine projects frozen Target states once per context position. Both L1 and
+refinement look up the original teacher row, including the batch offset.
+The comparison above predates this optimization. Longer contexts, trainable
+teacher inputs, mixed input dtypes and the PyTorch reference retain the
+gather-before-projection path.
+
 ## Recipe and held-out observations
 
 The catalog recipe is `configs/recipes/dspine_qwen3_8b.yaml` (Qwen3-8B Target,

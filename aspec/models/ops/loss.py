@@ -26,12 +26,24 @@ import torch
 import torch.nn.functional as F
 
 
-def use_sm90_tiled_l1(logits: torch.Tensor, target: torch.Tensor, indexed: bool = False) -> bool:
-    """Keep the established path outside compact SM90 BF16 distillation."""
+def supports_sm90_tiled_l1(logits: torch.Tensor) -> bool:
+    """Check the Draft side before choosing how many teacher rows to project."""
     return (
         not torch.compiler.is_compiling()
         and logits.is_cuda
         and logits.dtype == torch.bfloat16
+        and logits.numel() > 0
+        and len(logits.shape) > 0
+        and logits.shape[-1] > 4096
+        and logits.is_contiguous()
+        and torch.cuda.get_device_capability(logits.device) == (9, 0)
+    )
+
+
+def use_sm90_tiled_l1(logits: torch.Tensor, target: torch.Tensor, indexed: bool = False) -> bool:
+    """Keep the established path outside compact SM90 BF16 distillation."""
+    return (
+        supports_sm90_tiled_l1(logits)
         and target.dtype == logits.dtype
         and target.device == logits.device
         and not target.requires_grad
@@ -39,12 +51,7 @@ def use_sm90_tiled_l1(logits: torch.Tensor, target: torch.Tensor, indexed: bool 
             target.ndim == 3 and target.shape[0] == logits.shape[0]
             and target.shape[-1] == logits.shape[-1]
         ))
-        and logits.numel() > 0
-        and len(logits.shape) > 0
-        and logits.shape[-1] > 4096
-        and logits.is_contiguous()
         and target.is_contiguous()
-        and torch.cuda.get_device_capability(logits.device) == (9, 0)
     )
 
 
