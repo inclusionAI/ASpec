@@ -19,11 +19,13 @@ from collections.abc import Mapping
 from enum import StrEnum
 
 VAT_KD_TEMPERATURE_MIN = 1e-6
-VAT_KD_TEMPERATURE_MAX = math.sqrt(3.4028234663852886e38)
+# Above this, O(1) logit differences divided by T fall below FP32 softmax
+# resolution and the KL*T^2 signal/gradient can round to zero.
+VAT_KD_TEMPERATURE_MAX = 1e4
 
 
 def validate_vat_kd_temperature(temperature, *, label: str = "VAT kd_temperature") -> float:
-    """Reject temperatures whose FP32 ``1/T`` or ``T**2`` scale can overflow."""
+    """Reject temperatures whose FP32 KL/gradient scale can overflow or vanish."""
     if (
         isinstance(temperature, bool)
         or not isinstance(temperature, (int, float))

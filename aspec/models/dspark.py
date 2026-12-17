@@ -174,6 +174,8 @@ class DSparkModel(DFlashModel):
                     "DSpark VAT KD distillation and L1 distillation are mutually "
                     "exclusive; set dspark_l1_loss_alpha=0 or vat.kd_weight=0"
                 )
+            if self.vat_accept_head_weight <= 0:
+                draft_model.confidence_head.requires_grad_(False)
         self.l1_loss_backend = None
         self.l1_kernel_invocations = {}
         self._use_l1_kernel_optimizations = True
@@ -479,6 +481,7 @@ class DSparkModel(DFlashModel):
             and self.draft_context_parallel_size == 1
             and last_hidden_states.shape[1] == seq_len
             and seq_len <= cache_tokens
+            and (not vat_mode or bsz * seq_len <= self.vat_chunk_size)
             and seq_len < 2 * (sum(counts) - counts[largest_chunk]) * self.block_size
         )
         # Choose which projections to retain, never change execution order or
@@ -508,9 +511,15 @@ class DSparkModel(DFlashModel):
                 and self.draft_context_parallel_size == 1
                 and last_hidden_states.shape[1] == seq_len
                 and bsz * seq_len <= context_budget
+                and (not vat_mode or bsz * seq_len <= self.vat_chunk_size)
                 and seq_len < sum(counts) * self.block_size
             )
         cached_chunks = context_chunks if use_context else regular_chunks
+        if vat_mode:
+            cached_chunks = {
+                index for index in cached_chunks
+                if bsz * counts[index] * self.block_size <= self.vat_chunk_size
+            }
         context_teacher = None
         if use_context:
             context_teacher = F.linear(
@@ -529,7 +538,8 @@ class DSparkModel(DFlashModel):
                     hidden_4d[:, start:stop],
                     (self.draft_model.markov_head,
                      self.draft_model.confidence_head
-                     if (self.confidence_head_alpha > 0 or vat_mode) else None),
+                     if (self.confidence_head_alpha > 0
+                         or (vat_mode and self.vat_accept_head_weight > 0)) else None),
                 )
                 if vat_mode:
                     head_terms.append((
@@ -1069,23 +1079,27 @@ class DSparkModel(DFlashModel):
 
         conf_num = logits.new_zeros((), dtype=torch.float32)
         if self.draft_model.confidence_head is not None:
-            if self.draft_model.confidence_head_with_markov:
-                # Keep the two embedding backward reductions independent. Sharing
-                # this lookup changes BF16 scatter/add rounding for repeated IDs.
-                prev_emb = self.draft_model.markov_head.get_prev_embeddings(
-                    prev_ids
-                ).to(hidden.dtype)
-                conf_features = torch.cat([hidden, prev_emb], dim=-1)
-            else:
-                conf_features = hidden
-            prediction = self.draft_model.confidence_head(conf_features).float()
-            labels = match.float()
-            supervision = self.vat_objective.accept_supervision(vis_prefix, accepted)
-            accept_mask = objective_weights * supervision.to(objective_weights.dtype)
-            conf_bce = F.binary_cross_entropy_with_logits(
-                prediction, labels, reduction="none"
-            )
-            conf_num = (conf_bce * accept_mask).sum()
+            conf_grad_enabled = self.vat_accept_head_weight > 0
+            with torch.set_grad_enabled(
+                torch.is_grad_enabled() and conf_grad_enabled
+            ):
+                if self.draft_model.confidence_head_with_markov:
+                    # Keep the two embedding backward reductions independent. Sharing
+                    # this lookup changes BF16 scatter/add rounding for repeated IDs.
+                    prev_emb = self.draft_model.markov_head.get_prev_embeddings(
+                        prev_ids
+                    ).to(hidden.dtype)
+                    conf_features = torch.cat([hidden, prev_emb], dim=-1)
+                else:
+                    conf_features = hidden
+                prediction = self.draft_model.confidence_head(conf_features).float()
+                labels = match.float()
+                supervision = self.vat_objective.accept_supervision(vis_prefix, accepted)
+                accept_mask = objective_weights * supervision.to(objective_weights.dtype)
+                conf_bce = F.binary_cross_entropy_with_logits(
+                    prediction, labels, reduction="none"
+                )
+                conf_num = (conf_bce * accept_mask).sum()
 
         cov_num = logits.new_zeros((), dtype=torch.float32)
         if self.vat_self_cov_weight > 0:

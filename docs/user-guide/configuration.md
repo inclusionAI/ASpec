@@ -99,10 +99,11 @@ training:
     accept_mode: greedy
 ```
 
-`kd_temperature` must be finite and in `[1e-6, 1.84467e+19]` so the FP32 `1/T`
-and `T**2` scales remain finite. `chunk_size` bounds per-chunk projection/loss
-rows rather than loss mathematics; lower it for smaller GPU memory or larger
-vocabularies.
+`kd_temperature` must be finite and in `[1e-6, 1e4]`: lower values keep the FP32 `1/T`
+and `T**2` scales finite, and values above `1e4` can round O(1) logit differences below
+FP32 softmax resolution and erase the KL gradient. `chunk_size` bounds per-chunk VAT KD
+teacher-projection/loss rows and DSpark teacher-cache reuse rather than loss mathematics;
+lower it for smaller GPU memory or larger vocabularies.
 
 VAT requires `inference.store_last_hidden_states=true`, the greedy accept mode, non-packing CP1
 execution and no MTP conditioning or indexer warmup. DSpark VAT also requires

@@ -126,7 +126,9 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
             topology["training_objective"]["loss_normalization"] = "global_microbatch_mean_v1"
             topology["training_objective"]["lm_head_precision"] = getattr(args, "dspark_lm_head_precision", "bf16")
             topology["training_objective"]["loss_recipe"] = getattr(args, "dspark_loss_recipe", "deepspec")
-            fields += ("loss_objective", "confidence_head_alpha")
+            fields += ("confidence_head_alpha",)
+            if str(getattr(args, "dspark_loss_objective", "decay")).lower() != "decay":
+                fields += ("loss_objective",)
             for side in ("target", "draft"):
                 for name, default in (("temperature", 1.0), ("top_p", 1.0), ("top_k", -1)):
                     key = f"l1_{side}_{name}"

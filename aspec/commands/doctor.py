@@ -81,8 +81,10 @@ def check_vat_feature_config(result, config_path):
     if "vat" not in objectives:
         return
     inference = config.get("inference") or {}
-    enabled = bool(inference.get("store_last_hidden_states", False))
-    prenorm = bool(inference.get("last_hidden_states_prenorm", False))
+    enabled = bool(inference.get("store_last_hidden_states", True))
+    engine = str(inference.get("inference_engine_type", "sgl"))
+    prenorm_value = inference.get("last_hidden_states_prenorm")
+    prenorm = bool(engine == "vllm") if prenorm_value is None else bool(prenorm_value)
     ok = enabled and not prenorm
     result["checks"].append({
         "package": "target_last_hidden_state",
@@ -162,7 +164,11 @@ def inspect_environment(*, gpu=False, target=False, backend=None, config_path=No
             except importlib.metadata.PackageNotFoundError:
                 pass
     if backend == "megatron":
-        return _inspect_megatron_environment(gpu=gpu, target=target)
+        result = _inspect_megatron_environment(gpu=gpu, target=target)
+        if config_path is not None:
+            check_vat_feature_config(result, config_path)
+            result["ok"] = not result["errors"]
+        return result
     result = {"python": sys.executable, "prefix": sys.prefix, "platform": platform.platform(),
               "gpu_requested": gpu, "target_requested": target, "checks": [], "errors": []}
     result["dependencies"] = check_dependency_metadata()

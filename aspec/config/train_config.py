@@ -146,7 +146,7 @@ class VatConfig:
     accept_head_weight: float = 1.0
     self_cov_weight: float = 0.0
     self_cov_floor: float = 1.0e-6
-    chunk_size: int = 1024  # Rows per teacher-projection/loss chunk; lower for tighter memory.
+    chunk_size: int = 1024  # Rows per VAT KD projection/loss chunk and cache-reuse bound; lower for tighter memory.
     accept_mode: str = "greedy"
 
 

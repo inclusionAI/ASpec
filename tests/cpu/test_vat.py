@@ -67,6 +67,16 @@ def test_vat_accepted_prefix_and_weights_match_naive_formula():
         assert not weights.requires_grad
 
 
+def test_vat_position_weights_tiny_positive_gamma_keeps_zero_exponent_finite():
+    accepted = torch.tensor([[0, 2, 1]])
+    weights = vat_position_weights(accepted, block_size=3, gamma=1e-50)
+    exponent = (
+        torch.arange(3).float().unsqueeze(0) - accepted.float().unsqueeze(-1)
+    ).clamp_min(0)
+    assert torch.isfinite(weights).all()
+    assert torch.equal(weights == 1.0, exponent == 0)
+
+
 def test_vat_prediction_start_offset_and_empty_blocks():
     match = torch.ones(1, 2, 5, dtype=torch.bool)
     visible = torch.ones(1, 2, 5, dtype=torch.bool)
@@ -236,7 +246,7 @@ def test_vat_kd_temperature_range_is_validated_across_entry_points():
     hidden = torch.zeros(1, 2)
     weight = torch.zeros(4, 2)
     active = torch.tensor([0])
-    for temperature in (1e-50, 1e20, float("nan"), float("inf")):
+    for temperature in (1e-50, 1e5, 1e20, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="kd_temperature"):
             chunked_teacher_kl_and_match(
                 draft, hidden, weight,
@@ -247,12 +257,29 @@ def test_vat_kd_temperature_range_is_validated_across_entry_points():
                 draft, draft,
                 temperature=temperature, chunk_rows=1, active=active,
             )
-    with pytest.raises(ValueError, match="kd_temperature"):
-        DFlashModel(
-            _tiny_dflash().draft_model, block_size=4, num_anchors=2,
-            attention_backend="sdpa", loss_objective="vat",
-            vat_kd_temperature=1e-50,
-        )
+    for temperature in (1e-50, 1e5):
+        with pytest.raises(ValueError, match="kd_temperature"):
+            DFlashModel(
+                _tiny_dflash().draft_model, block_size=4, num_anchors=2,
+                attention_backend="sdpa", loss_objective="vat",
+                vat_kd_temperature=temperature,
+            )
+
+
+def test_vat_kd_temperature_limit_preserves_distillation_signal():
+    draft = torch.tensor([[1.0, 0.0]], requires_grad=True)
+    teacher = torch.tensor([[0.0, 1.0]])
+    active = torch.tensor([0])
+    kl = chunked_kl_from_logits(
+        draft, teacher, temperature=1e4, chunk_rows=1, active=active
+    )
+    kl.sum().backward()
+    torch.testing.assert_close(
+        kl.detach(), torch.full((1,), 0.5), atol=1e-3, rtol=1e-2
+    )
+    torch.testing.assert_close(
+        draft.grad, torch.tensor([[0.5, -0.5]]), atol=5e-3, rtol=1e-2
+    )
 
 
 def test_chunked_teacher_kl_fallback_matches_forward_autocast():
@@ -511,6 +538,75 @@ def test_dspark_vat_forward_metrics_and_gradients(l1_alpha, expect_observations)
     )
 
 
+def test_dspark_vat_zero_accept_weight_does_not_update_confidence_head():
+    torch.manual_seed(11)
+    model = _tiny_dspark(vat_accept_head_weight=0.0)
+    head_parameters = list(model.draft_model.confidence_head.parameters())
+    assert head_parameters
+    assert all(not parameter.requires_grad for parameter in head_parameters)
+    generator = torch.Generator().manual_seed(91)
+    batch = {
+        "input_ids": torch.randint(0, 23, (1, 29), generator=generator),
+        "hidden_states_list": [],
+        "loss_mask": torch.ones(1, 29),
+        "lm_head_weight": torch.randn(23, 8, generator=generator) * 0.1,
+        "last_hidden_states": torch.randn(1, 29, 8, generator=generator),
+    }
+    anchors = torch.tensor([[2, 7, 13, 18, 22, 999]])
+    keep = torch.tensor([[True, True, True, True, True, False]])
+    loss, *_rest, components, _terms = model(
+        **batch, injected_anchors=anchors, injected_keep_mask=keep
+    )
+    assert torch.isfinite(loss)
+    assert "vat/accept_loss" in components
+    before = [parameter.detach().clone() for parameter in head_parameters]
+    loss.backward()
+    assert all(parameter.grad is None for parameter in head_parameters)
+    optimizer = torch.optim.AdamW(
+        list(model.parameters()), lr=1e-2, weight_decay=0.1
+    )
+    optimizer.step()
+    for parameter, expected in zip(head_parameters, before, strict=True):
+        torch.testing.assert_close(parameter, expected)
+
+
+def test_dspark_vat_teacher_cache_respects_vat_chunk_size():
+    seq_len = 12
+    anchors = torch.tensor([[1, 3, 5, 7]])
+    keep = torch.ones(1, 4, dtype=torch.bool)
+    for vat_chunk_size, expected_context, expected_blocks in [
+        (32, seq_len, 4),
+        (11, 0, 4),
+        (7, 0, 0),
+    ]:
+        torch.manual_seed(11)
+        model = _tiny_dspark(
+            num_anchors=2, l1_loss_alpha=0.0, vat_kd_weight=1.0,
+            vat_chunk_size=vat_chunk_size,
+        )
+        model.draft_model.hidden = torch.nn.Parameter(
+            torch.randn(1, anchors.shape[1] * model.block_size, 8) * 0.1
+        )
+        model._draft_backbone = lambda *args, _model=model, **kwargs: (
+            _model.draft_model.hidden, anchors, keep, anchors.shape[1]
+        )
+        generator = torch.Generator().manual_seed(91)
+        batch = {
+            "input_ids": torch.randint(0, 23, (1, seq_len), generator=generator),
+            "hidden_states_list": [],
+            "loss_mask": torch.ones(1, seq_len),
+            "lm_head_weight": torch.randn(23, 8, generator=generator) * 0.1,
+            "last_hidden_states": torch.randn(1, seq_len, 8, generator=generator),
+        }
+        loss, *_rest = model(
+            **batch, injected_anchors=anchors, injected_keep_mask=keep
+        )
+        assert torch.isfinite(loss)
+        assert model.loss_head_cached_context_tokens_observed == expected_context
+        assert model.loss_head_cached_teacher_blocks_observed == expected_blocks
+        assert model.loss_head_cached_draft_blocks_observed == expected_blocks
+
+
 @pytest.mark.parametrize("vat_kd_weight,expect_kl", [(1.0, True), (0.0, False)])
 def test_dspark_vat_kd_and_accept_only_use_chunked_teacher_projection(
     monkeypatch, vat_kd_weight, expect_kl
@@ -686,6 +782,7 @@ def test_vat_plan_metadata_and_fail_closed_matrix(tmp_path):
         (dspark_vat + ["training.vat.accept_mode=rejection"], "accept_mode"),
         (dspark_vat + ["training.dspark_loss_objective=dpace"], "dspark_loss_objective"),
         (dspark_vat + ["training.vat.kd_temperature=1e-50"], "kd_temperature"),
+        (dspark_vat + ["training.vat.kd_temperature=1e5"], "kd_temperature"),
         (dspark_vat + ["training.dspark_loss_decay_gamma=.nan"], "gamma"),
     ]:
         if match == "accept_mode" or match == "dspark_loss_objective":
@@ -769,6 +866,49 @@ def test_vat_checkpoint_resume_identity_tracks_objective_and_vat_fields(tmp_path
     args.dflash_loss_objective = "decay"
     with pytest.raises(RuntimeError, match="loss_objective"):
         _validate_exact_resume_topology(args, metadata)
+
+
+def test_dspark_decay_checkpoint_topology_omits_legacy_unknown_objective(tmp_path):
+    from pathlib import Path
+
+    from aspec.config.train_config import load_config
+    from aspec.planning import compile_execution_plan
+    from aspec.training.checkpoint import (
+        _logical_training_topology,
+        _validate_exact_resume_topology,
+    )
+
+    root = Path(__file__).parents[2]
+    config_path = root / "configs/examples/sglang_qwen3_8b_dspark.yaml"
+    target = _fake_qwen_target(tmp_path)
+    config = load_config(
+        config_path=str(config_path),
+        cli_args=[f"model.target_model_path={target}"],
+    )
+    args = compile_execution_plan(config, config_path=str(config_path)).to_runtime_args()
+    topology = _logical_training_topology(args, args.world_size)
+    assert "loss_objective" not in topology["training_objective"]
+    _validate_exact_resume_topology(
+        args, {"world_size": args.world_size, "training_topology": topology}
+    )
+    vat_config = load_config(
+        config_path=str(config_path),
+        cli_args=[
+            f"model.target_model_path={target}",
+            "training.dspark_loss_objective=vat",
+            "training.dspark_confidence_head_alpha=0",
+            "training.dspark_l1_loss_alpha=0",
+        ],
+    )
+    vat_args = compile_execution_plan(
+        vat_config, config_path=str(config_path)
+    ).to_runtime_args()
+    vat_topology = _logical_training_topology(vat_args, vat_args.world_size)
+    assert vat_topology["training_objective"]["loss_objective"] == "vat"
+    assert "vat" in vat_topology["training_objective"]
+    _validate_exact_resume_topology(
+        vat_args, {"world_size": vat_args.world_size, "training_topology": vat_topology}
+    )
 
 
 def test_vat_legacy_mixed_case_objective_exact_resumes(tmp_path):
@@ -986,11 +1126,42 @@ def test_doctor_checks_vat_last_hidden_feature_config(tmp_path):
     assert out["checks"][0]["ok"]
     assert not out["errors"]
 
+    omitted = tmp_path / "omitted.yaml"
+    omitted.write_text("training:\n  dspark_loss_objective: vat\n")
+    out = result()
+    check_vat_feature_config(out, omitted)
+    assert out["checks"][0]["ok"]
+    assert not out["errors"]
+
     decay = tmp_path / "decay.yaml"
     decay.write_text("training:\n  dspark_loss_objective: decay\n")
     out = result()
     check_vat_feature_config(out, decay)
     assert not out["checks"] and not out["errors"]
+
+
+def test_doctor_megatron_applies_vat_config_check(tmp_path, monkeypatch):
+    import aspec.commands.doctor as doctor
+
+    disabled = tmp_path / "disabled.yaml"
+    disabled.write_text(
+        "training:\n"
+        "  dspark_loss_objective: vat\n"
+        "inference:\n"
+        "  store_last_hidden_states: false\n"
+    )
+    monkeypatch.setattr(
+        doctor,
+        "_inspect_megatron_environment",
+        lambda **_kwargs: {"checks": [], "errors": [], "ok": True},
+    )
+    out = doctor.inspect_environment(backend="megatron", config_path=disabled)
+    assert not out["ok"]
+    assert any(
+        check["package"] == "target_last_hidden_state" and not check["ok"]
+        for check in out["checks"]
+    )
+    assert any("store_last_hidden_states" in error for error in out["errors"])
 
 
 def test_vat_rejects_mtp_conditioning_and_indexer_warmup():

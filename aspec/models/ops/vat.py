@@ -121,7 +121,9 @@ def vat_position_weights(
         shape = (*accepted.shape, block_size)
         return torch.ones(shape, device=accepted.device, dtype=output_dtype)
     exponent = (relative - accepted_float.unsqueeze(-1)).clamp_min(0)
-    return torch.exp(-exponent / float(gamma)).to(dtype=output_dtype)
+    decay = torch.exp(-exponent / float(gamma))
+    weights = torch.where(exponent == 0, torch.ones_like(decay), decay)
+    return weights.to(dtype=output_dtype)
 
 
 def vat_accept_supervision(

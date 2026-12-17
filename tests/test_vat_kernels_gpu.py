@@ -300,8 +300,29 @@ def test_chunked_teacher_kl_fused_binds_noncurrent_device():
 
 
 @pytest.mark.parametrize("indexed", [False, True])
-def test_tiled_l1_and_match_matches_reference_and_replay_cache(indexed):
+def test_tiled_l1_and_match_matches_reference_and_replay_cache(indexed, monkeypatch):
+    import aspec.models.ops.tiled_l1 as tiled_l1_module
     from aspec.models.ops.tiled_l1 import tiled_l1_and_match_from_logits
+
+    launches = []
+    original_kernels = {
+        name: getattr(tiled_l1_module, name)
+        for name in ("_stats_match", "_merge_stats_match", "_partials", "_merge_partials")
+    }
+
+    class _TrackedKernel:
+        def __init__(self, name, kernel):
+            self.name = name
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append(self.name)
+                return self.kernel[grid](*args, **kwargs)
+            return launch
+
+    for name, kernel in original_kernels.items():
+        monkeypatch.setattr(tiled_l1_module, name, _TrackedKernel(name, kernel))
 
     torch.manual_seed(31)
     rows, vocab, context = 5, 8193, 17
@@ -323,6 +344,9 @@ def test_tiled_l1_and_match_matches_reference_and_replay_cache(indexed):
         draft, teacher, target_indices=indices, _replay_cache=cache
     )
     assert "match_statistics" in cache
+    assert launches == [
+        "_stats_match", "_merge_stats_match", "_partials", "_merge_partials"
+    ]
     expected_target = teacher[indices] if indexed else teacher
     reference_input = draft_base.clone().requires_grad_(True)
     reference = (
@@ -340,10 +364,12 @@ def test_tiled_l1_and_match_matches_reference_and_replay_cache(indexed):
     assert relative.item() < 1e-2
 
     # Replaying the same head chunk must reuse cached statistics and match.
+    launches_before_replay = list(launches)
     draft_replay = draft_base.clone().requires_grad_(True)
     replay_loss, replay_match = tiled_l1_and_match_from_logits(
         draft_replay, teacher, target_indices=indices, _replay_cache=cache
     )
+    assert launches == launches_before_replay
     assert torch.equal(replay_loss, loss.detach())
     assert torch.equal(replay_match, match)
     (replay_loss * weights).sum().backward()
@@ -652,16 +678,32 @@ def test_vat_multi_step_training_stays_finite_on_gpu():
         attention_backend="sdpa", vat_chunk_size=32,
     ).cuda().bfloat16()
     for model in (dflash, dspark):
-        optimizer = torch.optim.AdamW(
-            [parameter for parameter in model.parameters() if parameter.requires_grad],
-            lr=1e-4,
+        expected_heads = (
+            [p for name, p in model.named_parameters() if "confidence_head" in name]
+            if isinstance(model, DSparkModel)
+            else [p for name, p in model.named_parameters() if "vat_accept_head" in name]
         )
-        for _ in range(8):
+        assert expected_heads
+        parameters = [p for p in model.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(parameters, lr=1e-4)
+        for step in range(8):
             optimizer.zero_grad(set_to_none=True)
             loss = model(**batch)[0]
-            assert torch.isfinite(loss)
+            assert torch.isfinite(loss), f"{type(model).__name__} loss non-finite at step {step}"
             loss.backward()
+            grads = [p.grad for p in parameters if p.grad is not None]
+            assert grads, f"{type(model).__name__} produced no gradients at step {step}"
+            assert all(torch.isfinite(grad).all() for grad in grads), (
+                f"{type(model).__name__} non-finite gradient at step {step}"
+            )
+            assert all(
+                p.grad is not None and torch.isfinite(p.grad).all()
+                for p in expected_heads
+            ), f"{type(model).__name__} VAT head missing a finite gradient at step {step}"
             optimizer.step()
-        assert torch.isfinite(loss)
-        parameters = [p for p in model.parameters() if p.requires_grad]
-        assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in parameters)
+            assert all(torch.isfinite(p).all() for p in parameters), (
+                f"{type(model).__name__} non-finite parameter after step {step}"
+            )
+        assert any(
+            p.grad is not None and p.grad.abs().sum() > 0 for p in expected_heads
+        )
