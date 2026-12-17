@@ -1,6 +1,6 @@
 # Training benchmark results
 
-This page combines the **2026-10-30 H200 DSpark comparison** for Qwen3-8B
+This page combines the **2026-10-30 Hopper DSpark comparison** for Qwen3-8B
 and Qwen3.8-27B with the **2026-11-07 Qwen3.5-9B comparison**. Each study
 retains its measured source and runtime identity. Throughput means committed
 training input tokens per second; it is not speculative-decoding speed or an
@@ -115,7 +115,7 @@ weight trajectories across different framework implementations.
 
 ## Draft-only training
 
-Draft-only controls use one H200 GPU, CP1, common resident Target activations and
+Draft-only controls use one Hopper GPU, CP1, common resident Target activations and
 common initial Draft weights. They run 16 warmup plus 64 measured updates and
 exclude Target execution, transport, feature loading and initialization. Every
 framework uses padded-document MBS1; accumulation preserves the workload's
@@ -186,11 +186,11 @@ Git revisions for those exports remain `null`; the AngelSpec revision above iden
 base. The fingerprints cover the captured modules, while dependencies and workload settings are
 reported separately.
 
-All workloads use H200 allocations, with eight GPUs per online run and one GPU
-per resident control. The 9B study uses two nodes independently; their NVML
-labels report L20X/8.9 while actual PyTorch execution reports SM90 on both.
-Baselines and ASpec 4K use one node; ASpec 256K uses the other. Each online run
-remains within a single node.
+All workloads use Hopper GPUs, with eight GPUs per online run and one GPU per
+resident control. The 9B study uses two nodes independently. On both nodes,
+NVML reports compute capability 8.9, while PyTorch reports SM90 at runtime.
+Baselines and ASpec 4K use one node, and ASpec 256K uses the other. Each online
+run remains within a single node.
 
 Normal NVLink and capacity-correct source/ready/destination/host buffers are
 enabled where supported. No CPU, tile, kernel or learning-rate sweep is used to
