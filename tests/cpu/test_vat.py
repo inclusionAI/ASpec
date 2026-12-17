@@ -941,3 +941,115 @@ def test_vat_export_excludes_accept_head_and_rejects_unexpected_tensors(
             output_dir=tmp_path / "published2",
             config_path=config_path,
         )
+
+
+def test_doctor_checks_vat_last_hidden_feature_config(tmp_path):
+    from aspec.commands.doctor import check_vat_feature_config
+
+    def result():
+        return {"checks": [], "errors": []}
+
+    disabled = tmp_path / "disabled.yaml"
+    disabled.write_text(
+        "training:\n"
+        "  dspark_loss_objective: vat\n"
+        "inference:\n"
+        "  store_last_hidden_states: false\n"
+    )
+    out = result()
+    check_vat_feature_config(out, disabled)
+    assert not out["checks"][0]["ok"]
+    assert any("store_last_hidden_states" in error for error in out["errors"])
+
+    prenorm = tmp_path / "prenorm.yaml"
+    prenorm.write_text(
+        "training:\n"
+        "  dflash_loss_objective: vat\n"
+        "inference:\n"
+        "  store_last_hidden_states: true\n"
+        "  last_hidden_states_prenorm: true\n"
+    )
+    out = result()
+    check_vat_feature_config(out, prenorm)
+    assert not out["checks"][0]["ok"]
+    assert any("post-norm" in error for error in out["errors"])
+
+    enabled = tmp_path / "enabled.yaml"
+    enabled.write_text(
+        "training:\n"
+        "  dflash_loss_objective: vat\n"
+        "inference:\n"
+        "  store_last_hidden_states: true\n"
+    )
+    out = result()
+    check_vat_feature_config(out, enabled)
+    assert out["checks"][0]["ok"]
+    assert not out["errors"]
+
+    decay = tmp_path / "decay.yaml"
+    decay.write_text("training:\n  dspark_loss_objective: decay\n")
+    out = result()
+    check_vat_feature_config(out, decay)
+    assert not out["checks"] and not out["errors"]
+
+
+def test_vat_rejects_mtp_conditioning_and_indexer_warmup():
+    from omegaconf import OmegaConf
+
+    from aspec.planning import PlanCompileError, _validate_vat_plan_config
+
+    config = OmegaConf.create(
+        {
+            "training": {
+                "dflash_loss_objective": "vat",
+                "dspark_loss_objective": "decay",
+                "dflash_block_size": 4,
+                "dflash_loss_decay_gamma": 2.0,
+                "draft_context_parallel_size": 1,
+                "dflash_packing": False,
+                "vat": {
+                    "kd_weight": 1.0,
+                    "kd_temperature": 2.0,
+                    "accept_head_weight": 1.0,
+                    "self_cov_weight": 0.0,
+                    "self_cov_floor": 1e-6,
+                    "chunk_size": 8,
+                    "accept_mode": "greedy",
+                },
+            },
+            "inference": {"store_last_hidden_states": True},
+        }
+    )
+    _validate_vat_plan_config(config, "dflash", {"architectures": ["DFlashDraftModel"]}, {})
+    with pytest.raises(PlanCompileError, match="MTP conditioning"):
+        _validate_vat_plan_config(
+            config,
+            "dflash",
+            {"architectures": ["DFlashDraftModel"], "mtp_conditioning": {"mode": "hidden"}},
+            {},
+        )
+    with pytest.raises(PlanCompileError, match="indexer warmup"):
+        _validate_vat_plan_config(
+            config,
+            "dflash",
+            {"architectures": ["DFlashDraftModel"]},
+            {"dsa": {"training_stage": "indexer_warmup"}},
+        )
+
+
+def test_chunked_teacher_kl_and_match_empty_active_has_zero_grad():
+    torch.manual_seed(13)
+    rows, vocab, hidden = 3, 7, 4
+    draft = torch.randn(rows, vocab, requires_grad=True)
+    hidden_states = torch.randn(rows, hidden)
+    weight = torch.randn(vocab, hidden)
+    active = torch.empty(0, dtype=torch.long)
+    kl, match = chunked_teacher_kl_and_match(
+        draft, hidden_states, weight, temperature=1.5,
+        chunk_rows=2, active=active, compute_kl=True,
+    )
+    assert torch.count_nonzero(kl) == 0
+    assert not match.any()
+    kl.sum().backward()
+    assert draft.grad is not None
+    assert torch.count_nonzero(draft.grad) == 0

@@ -61,7 +61,9 @@ unsupported SGLang version are rejected. `--check` never installs dependencies o
 
 Optionally run `aspec doctor` in Draft, or `aspec doctor --target` in Target to
 check its runtime and patch. Add `--gpu` to check CUDA and native libraries on an
-allocated GPU. These checks do not run training.
+allocated GPU. Pass `--config /path/to/run.yaml` to check that VAT runs enable
+`inference.store_last_hidden_states=true` with post-norm target features. These
+checks do not run training.
 
 ## First run
 
