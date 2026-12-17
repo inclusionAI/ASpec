@@ -26,25 +26,23 @@ import torch
 import torch.nn.functional as F
 
 
-def supports_sm90_tiled_l1(logits: torch.Tensor) -> bool:
-    """Check the Draft side before choosing how many teacher rows to project."""
+def _supports_tiled_l1(logits: torch.Tensor, capabilities, *, max_vocab=None) -> bool:
     return (
         not torch.compiler.is_compiling()
         and logits.is_cuda
         and logits.dtype == torch.bfloat16
         and logits.numel() > 0
         and len(logits.shape) > 0
-        and logits.shape[-1] > 4096
+        and 4096 < logits.shape[-1]
+        and (max_vocab is None or logits.shape[-1] <= max_vocab)
         and logits.is_contiguous()
-        and torch.cuda.get_device_capability(logits.device) == (9, 0)
+        and torch.cuda.get_device_capability(logits.device) in capabilities
     )
 
 
-def use_sm90_tiled_l1(logits: torch.Tensor, target: torch.Tensor, indexed: bool = False) -> bool:
-    """Keep the established path outside compact SM90 BF16 distillation."""
+def _tiled_l1_contract(logits: torch.Tensor, target: torch.Tensor, indexed: bool):
     return (
-        supports_sm90_tiled_l1(logits)
-        and target.dtype == logits.dtype
+        target.dtype == logits.dtype
         and target.device == logits.device
         and not target.requires_grad
         and (logits.shape == target.shape if not indexed else (
@@ -52,6 +50,19 @@ def use_sm90_tiled_l1(logits: torch.Tensor, target: torch.Tensor, indexed: bool 
             and target.shape[-1] == logits.shape[-1]
         ))
         and target.is_contiguous()
+    )
+
+
+def supports_sm90_tiled_l1(logits: torch.Tensor) -> bool:
+    """Check the Draft side before choosing how many teacher rows to project."""
+    return _supports_tiled_l1(logits, {(9, 0)})
+
+
+def use_sm90_tiled_l1(logits: torch.Tensor, target: torch.Tensor, indexed: bool = False) -> bool:
+    """Keep the established path outside compact SM90 BF16 distillation."""
+    return (
+        supports_sm90_tiled_l1(logits)
+        and _tiled_l1_contract(logits, target, indexed)
     )
 
 
@@ -77,6 +88,19 @@ def use_cutedsl_speculators_loss(logits, teacher=None, indexed=False):
         ))
         and torch.cuda.get_device_capability(logits.device) in {(9, 0), (10, 0)}
         and _have_cutedsl_loss()
+    )
+
+
+def use_vat_tiled_l1(logits: torch.Tensor, target: torch.Tensor,
+                     indexed: bool = False) -> bool:
+    """Whether the tiled L1+match kernel serves a compact VAT head chunk.
+
+    The SM90 path is already covered by :func:`use_sm90_tiled_l1`; the
+    Blackwell RTX 6000D (sm_120) profile validated the same kernel family.
+    """
+    return (
+        _supports_tiled_l1(logits, {(9, 0), (12, 0)}, max_vocab=2**24)
+        and _tiled_l1_contract(logits, target, indexed)
     )
 
 

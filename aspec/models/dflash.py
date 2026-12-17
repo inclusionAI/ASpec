@@ -33,6 +33,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from aspec.config.draft_algorithm import validate_vat_kd_temperature
 from aspec.config.draft_attention import (
     resolve_draft_attention,
     resolve_draft_head_layout,
@@ -49,8 +50,67 @@ from aspec.models.ops.anchors import (
     validate_injected_anchors,
 )
 from aspec.models.ops.flex_attention import compile_friendly_create_block_mask
+from aspec.models.ops.vat import (
+    VATObjective,
+    chunked_target_nll,
+    chunked_teacher_kl_and_match,
+    vat_self_coverage,
+)
 
-_VALID_DFLASH_LOSS_OBJECTIVES = {"decay", "dpace"}
+_VALID_DFLASH_LOSS_OBJECTIVES = {"decay", "dpace", "vat"}
+
+
+def _validate_vat_option_values(
+    *,
+    kd_weight,
+    kd_temperature,
+    accept_head_weight,
+    self_cov_weight,
+    self_cov_floor,
+    chunk_size,
+    accept_mode,
+) -> None:
+    import math
+
+    for name, value in (
+        ("kd_weight", kd_weight),
+        ("kd_temperature", kd_temperature),
+        ("accept_head_weight", accept_head_weight),
+        ("self_cov_weight", self_cov_weight),
+        ("self_cov_floor", self_cov_floor),
+    ):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"VAT {name} must be numeric")
+        if not math.isfinite(float(value)):
+            raise ValueError(f"VAT {name} must be finite")
+    if kd_weight < 0:
+        raise ValueError("VAT kd_weight must be non-negative")
+    validate_vat_kd_temperature(kd_temperature, label="VAT kd_temperature")
+    if accept_head_weight < 0:
+        raise ValueError("VAT accept_head_weight must be non-negative")
+    if self_cov_weight < 0:
+        raise ValueError("VAT self_cov_weight must be non-negative")
+    if not 0.0 < self_cov_floor <= 1.0:
+        raise ValueError("VAT self_cov_floor must be in (0, 1]")
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError("VAT chunk_size must be a positive integer")
+    if str(accept_mode).lower() != "greedy":
+        raise ValueError("VAT accept_mode must be 'greedy'")
+
+
+def _draft_hidden_size(draft_model) -> int:
+    config = getattr(draft_model, "config", None)
+    hidden_size = getattr(config, "hidden_size", None)
+    if hidden_size is None:
+        hidden_size = getattr(draft_model, "hidden_size", None)
+    if hidden_size is None:
+        for parameter in getattr(draft_model, "parameters", lambda: [])():
+            if parameter.ndim == 2:
+                hidden_size = parameter.shape[-1]
+                break
+    if isinstance(hidden_size, bool) or not isinstance(hidden_size, int) or hidden_size < 1:
+        raise ValueError("VAT accept head requires a positive Draft hidden size")
+    return hidden_size
 
 
 def _dpace_position_weights(confidences: torch.Tensor, alpha: float) -> torch.Tensor:
@@ -222,6 +282,14 @@ class DFlashModel(nn.Module):
         deterministic_anchor_sampling: bool = False,
         anchor_seed: int = 0,
         anchor_sampling_scope: str = "row",
+        vat_kd_weight: Optional[float] = 1.0,
+        vat_kd_temperature: float = 2.0,
+        vat_accept_head_weight: float = 1.0,
+        vat_self_cov_weight: float = 0.0,
+        vat_self_cov_floor: float = 1.0e-6,
+        vat_chunk_size: int = 1024,
+        vat_accept_mode: str = "greedy",
+        _create_vat_accept_head: bool = True,
     ):
         super().__init__()
         loss_objective = loss_objective.lower()
@@ -248,6 +316,53 @@ class DFlashModel(nn.Module):
         self.loss_decay_gamma = loss_decay_gamma
         self.ce_loss_alpha = float(ce_loss_alpha)
         self.l1_loss_alpha = float(l1_loss_alpha)
+        self.vat_kd_weight = float(1.0 if vat_kd_weight is None else vat_kd_weight)
+        self.vat_kd_temperature = float(vat_kd_temperature)
+        self.vat_accept_head_weight = float(vat_accept_head_weight)
+        self.vat_self_cov_weight = float(vat_self_cov_weight)
+        self.vat_self_cov_floor = float(vat_self_cov_floor)
+        self.vat_chunk_size = int(vat_chunk_size)
+        self.vat_accept_mode = str(vat_accept_mode).lower()
+        self.vat_objective = None
+        if self.loss_objective == "vat":
+            _validate_vat_option_values(
+                kd_weight=self.vat_kd_weight,
+                kd_temperature=self.vat_kd_temperature,
+                accept_head_weight=self.vat_accept_head_weight,
+                self_cov_weight=self.vat_self_cov_weight,
+                self_cov_floor=self.vat_self_cov_floor,
+                chunk_size=self.vat_chunk_size,
+                accept_mode=self.vat_accept_mode,
+            )
+            if self.mtp_conditioning is not None:
+                raise ValueError("VAT does not support MTP conditioning; use the decay objective")
+            if block_size <= self.prediction_start:
+                raise ValueError("VAT requires at least one unknown prediction slot")
+            draft_config = getattr(draft_model, "config", None)
+            if any(getattr(draft_config, f"{kind}_training_stage", None) == "indexer_warmup"
+                   for kind in ("csa", "qsa", "dsa")):
+                raise ValueError("VAT does not support CSA/QSA/DSA indexer warmup")
+            if draft_context_parallel_size != 1:
+                raise NotImplementedError("VAT Phase 1 requires draft_context_parallel_size=1")
+            self.vat_objective = VATObjective(
+                block_size=self.block_size,
+                prediction_start=self.prediction_start,
+                gamma=self.loss_decay_gamma,
+                accept_mode=self.vat_accept_mode,
+            )
+            if _create_vat_accept_head and self.vat_accept_head_weight > 0:
+                hidden_size = _draft_hidden_size(draft_model)
+                parameters = (
+                    list(draft_model.parameters())
+                    if isinstance(draft_model, nn.Module)
+                    else []
+                )
+                kwargs = {}
+                if parameters:
+                    kwargs = {"device": parameters[0].device, "dtype": parameters[0].dtype}
+                self.vat_accept_head = nn.Linear(hidden_size, 1, **kwargs)
+            else:
+                self.vat_accept_head = None
         if self.mtp_conditioning and (block_size <= self.prediction_start
                                      or self.loss_objective != "decay"):
             raise ValueError("MTP conditioning requires decay loss and an unknown suffix slot")
@@ -315,10 +430,26 @@ class DFlashModel(nn.Module):
 
     @property
     def uses_target_hidden_states(self) -> bool:
-        return self.uses_target_distribution or bool(
+        return self.loss_objective == "vat" or self.uses_target_distribution or bool(
             self.mtp_conditioning and self.mtp_conditioning["mode"] == "hidden"
             and self.mtp_conditioning.get("feature_source", "draft") == "draft"
         )
+
+    def _validate_vat_forward_inputs(
+        self, *, ctx_doc_ids=None, packed_context_positions, packed_document_lengths
+    ):
+        if self.loss_objective != "vat":
+            return
+        if (
+            ctx_doc_ids is not None
+            or packed_context_positions is not None
+            or packed_document_lengths is not None
+        ):
+            raise ValueError("VAT Phase 1 does not support sequence packing")
+        draft_config = getattr(self.draft_model, "config", None)
+        if any(getattr(draft_config, f"{kind}_training_stage", None) == "indexer_warmup"
+               for kind in ("csa", "qsa", "dsa")):
+            raise ValueError("VAT does not support CSA/QSA/DSA indexer warmup")
 
     def _prepare_draft_prefix(self, input_ids, last_hidden_states, attention_mask, draft_prefix,
                               *packed_metadata):
@@ -1230,6 +1361,11 @@ class DFlashModel(nn.Module):
         """
         bsz, seq_len = input_ids.shape
         device = input_ids.device
+        self._validate_vat_forward_inputs(
+            ctx_doc_ids=ctx_doc_ids,
+            packed_context_positions=packed_context_positions,
+            packed_document_lengths=packed_document_lengths,
+        )
 
         router_logits = []
         csa_losses = []
@@ -1336,7 +1472,43 @@ class DFlashModel(nn.Module):
         flat_targets = target_ids.view(-1)
 
         objective_weights = weight_mask
-        if (
+        vat_terms = {}
+        vat_extra_numerator = logits.new_zeros((), dtype=torch.float32)
+        if self.loss_objective == "vat":
+            if last_hidden_states is None:
+                raise ValueError(
+                    "DFlash VAT requires target last_hidden_states; set "
+                    "inference.store_last_hidden_states=true in the run config."
+                )
+            visible = (
+                block_keep_mask.unsqueeze(-1)
+                & valid_label_mask
+                & (original_loss_mask_gathered > 0.5)
+            )
+            tgt_idx = (safe_label_indices - 1).clamp(min=0)
+            aligned_hidden = self._align_target_hidden_states(
+                last_hidden_states,
+                tgt_idx,
+                global_sequence_length=seq_len,
+                packed_context_positions=packed_context_positions,
+            )
+            active_rows = (weight_mask.reshape(-1) > 0).nonzero(as_tuple=False).flatten()
+            kl_rows, match_rows = chunked_teacher_kl_and_match(
+                flat_logits,
+                aligned_hidden.reshape(-1, aligned_hidden.size(-1)),
+                lm_head_weight,
+                temperature=self.vat_kd_temperature,
+                chunk_rows=self.vat_chunk_size,
+                active=active_rows,
+                compute_kl=self.vat_kd_weight > 0,
+            )
+            match = match_rows.view(bsz, n_blocks, self.block_size)
+            accepted, vis_prefix = self.vat_objective.accepted(match, visible)
+            vat_weights = self.vat_objective.weights(
+                accepted, dtype=weight_mask.dtype
+            )
+            objective_weights = weight_mask * vat_weights
+        elif (
             self.loss_objective == "decay"
             and self.loss_decay_gamma is not None
             and self.loss_decay_gamma > 0
@@ -1364,6 +1536,59 @@ class DFlashModel(nn.Module):
         flat_weights = objective_weights.view(-1)
         loss_numerator = (loss_per_token * flat_weights).sum()
         loss_denominator = flat_weights.sum()
+        if self.loss_objective == "vat":
+            vat_kd_num = logits.new_zeros((), dtype=torch.float32)
+            if self.vat_kd_weight > 0:
+                vat_kd_num = (kl_rows * flat_weights).sum()
+                vat_extra_numerator = vat_extra_numerator + self.vat_kd_weight * vat_kd_num
+            vat_accept_num = logits.new_zeros((), dtype=torch.float32)
+            if self.vat_accept_head is not None and self.vat_accept_head_weight > 0:
+                accept_logits = self.vat_accept_head(
+                    draft_hidden.view(bsz, n_blocks, self.block_size, -1)
+                ).squeeze(-1).float()
+                labels = self.vat_objective.dflash_labels(accepted).to(accept_logits.device)
+                supervision = self.vat_objective.accept_supervision(vis_prefix, accepted)
+                bce = F.binary_cross_entropy_with_logits(
+                    accept_logits, labels, reduction="none"
+                )
+                accept_mask = objective_weights * supervision.to(objective_weights.dtype)
+                vat_accept_num = (bce * accept_mask).sum()
+                vat_extra_numerator = (
+                    vat_extra_numerator
+                    + self.vat_accept_head_weight * vat_accept_num
+                )
+            vat_cov_num = logits.new_zeros((), dtype=torch.float32)
+            if self.vat_self_cov_weight > 0:
+                positions = torch.arange(self.block_size, device=device)
+                relative = (positions - self.prediction_start).clamp_min(0)
+                tail = vis_prefix & (relative.unsqueeze(0) >= accepted.unsqueeze(-1))
+                tail = tail & (weight_mask > 0)
+                cov_rows = tail.reshape(-1).nonzero(as_tuple=False).flatten()
+                nll_rows = chunked_target_nll(
+                    flat_logits,
+                    flat_targets,
+                    active=cov_rows,
+                    floor=self.vat_self_cov_floor,
+                    chunk_rows=self.vat_chunk_size,
+                )
+                nll = nll_rows.view(bsz, n_blocks, self.block_size)
+                coverage = vat_self_coverage(nll, tail)
+                vat_cov_num = (coverage * objective_weights).sum()
+                vat_extra_numerator = (
+                    vat_extra_numerator + self.vat_self_cov_weight * vat_cov_num
+                )
+            valid_blocks = vis_prefix.any(dim=-1)
+            mean_accepted_num = (accepted.float() * valid_blocks.float()).sum()
+            mean_accepted_den = valid_blocks.sum().float()
+            component_den = loss_denominator.detach()
+            vat_terms = {
+                "vat/kd_loss": (vat_kd_num.detach(), component_den),
+                "vat/accept_loss": (vat_accept_num.detach(), component_den),
+                "vat/self_cov_loss": (vat_cov_num.detach(), component_den),
+                "vat/mean_accepted": (
+                    mean_accepted_num.detach(), mean_accepted_den.detach()
+                ),
+            }
         extra_numerator, loss_components = self._extra_training_loss(
             draft_hidden=draft_hidden,
             logits=logits,
@@ -1386,9 +1611,11 @@ class DFlashModel(nn.Module):
         loss_components.update(csa_components)
         loss_components.update(qsa_components)
         loss_components.update(dsa_components)
+        loss_components.update(vat_terms)
         loss_numerator = (
             loss_numerator
             + extra_numerator
+            + vat_extra_numerator
             + moe_numerator
             + csa_numerator
             + qsa_numerator

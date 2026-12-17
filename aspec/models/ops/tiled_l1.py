@@ -26,6 +26,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 _BLOCK = 4096
+_MAX_EXACT_ARGMAX_VOCAB = 2**24
 
 
 @triton.jit(do_not_specialize=["TeacherRows"])
@@ -53,6 +54,71 @@ def _stats(X, Y, Stats, V: tl.constexpr, TILES: tl.constexpr, BLOCK: tl.constexp
     tl.store(Stats + base + 1, sx)
     tl.store(Stats + base + 2, my)
     tl.store(Stats + base + 3, sy)
+
+
+@triton.jit(do_not_specialize=["TeacherRows"])
+def _stats_match(X, Y, Stats, V: tl.constexpr,
+                 TILES: tl.constexpr, BLOCK: tl.constexpr,
+                 Index=None, TeacherRows=0):
+    row, tile = tl.program_id(0), tl.program_id(1)
+    row = row.to(tl.int64)
+    cols = tile * BLOCK + tl.arange(0, BLOCK)
+    valid = cols < V
+    x = tl.load(X + row * V + cols, valid, other=-float("inf")).to(tl.float32)
+    teacher_row = row if Index is None else tl.load(Index + row)
+    if Index is not None:
+        tl.device_assert((teacher_row >= 0) & (teacher_row < TeacherRows),
+                         "L1 teacher row index out of bounds")
+    y = tl.load(Y + teacher_row * V + cols, valid, other=-float("inf")).to(tl.float32)
+    mx, my = tl.max(x, 0), tl.max(y, 0)
+    sx, sy = tl.sum(tl.exp(x - mx), 0), tl.sum(tl.exp(y - my), 0)
+    sx = tl.where(mx == -float("inf"), 0.0, sx)
+    sy = tl.where(my == -float("inf"), 0.0, sy)
+    base = (row * TILES + tile) * 8
+    tl.store(Stats + base, mx)
+    tl.store(Stats + base + 1, sx)
+    tl.store(Stats + base + 2, my)
+    tl.store(Stats + base + 3, sy)
+    local = tl.arange(0, BLOCK)
+    x_arg = tile * BLOCK + tl.min(tl.where(valid & (x == mx), local, BLOCK), 0)
+    y_arg = tile * BLOCK + tl.min(tl.where(valid & (y == my), local, BLOCK), 0)
+    x_nan = tl.min(tl.where(valid & (x != x), cols, V), 0)
+    y_nan = tl.min(tl.where(valid & (y != y), cols, V), 0)
+    tl.store(Stats + base + 4, x_arg.to(tl.float32))
+    tl.store(Stats + base + 5, y_arg.to(tl.float32))
+    tl.store(Stats + base + 6, x_nan.to(tl.float32))
+    tl.store(Stats + base + 7, y_nan.to(tl.float32))
+
+
+@triton.jit
+def _merge_stats_match(Stats, Norms, Match, TILES: tl.constexpr,
+                       BLOCK: tl.constexpr, V: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    idx = tl.arange(0, BLOCK)
+    mask = idx < TILES
+    base = (row * TILES + idx) * 8
+    mx = tl.load(Stats + base, mask=mask, other=-float("inf"))
+    sx = tl.load(Stats + base + 1, mask=mask, other=0.0)
+    my = tl.load(Stats + base + 2, mask=mask, other=-float("inf"))
+    sy = tl.load(Stats + base + 3, mask=mask, other=0.0)
+    x_arg = tl.load(Stats + base + 4, mask=mask, other=float(V))
+    y_arg = tl.load(Stats + base + 5, mask=mask, other=float(V))
+    x_nan = tl.load(Stats + base + 6, mask=mask, other=float(V))
+    y_nan = tl.load(Stats + base + 7, mask=mask, other=float(V))
+    max_x, max_y = tl.max(mx, 0), tl.max(my, 0)
+    inv_x = tl.div_rn(1.0, tl.sum(sx * tl.exp(mx - max_x), 0))
+    inv_y = tl.div_rn(1.0, tl.sum(sy * tl.exp(my - max_y), 0))
+    tl.store(Norms + row * 4, max_x)
+    tl.store(Norms + row * 4 + 1, inv_x)
+    tl.store(Norms + row * 4 + 2, max_y)
+    tl.store(Norms + row * 4 + 3, inv_y)
+    x_best = tl.min(tl.where(mx == max_x, x_arg, float(V)), 0)
+    y_best = tl.min(tl.where(my == max_y, y_arg, float(V)), 0)
+    first_x_nan = tl.min(x_nan, 0)
+    first_y_nan = tl.min(y_nan, 0)
+    x_best = tl.where(first_x_nan < V, first_x_nan, x_best)
+    y_best = tl.where(first_y_nan < V, first_y_nan, y_best)
+    tl.store(Match + row, (x_best == y_best).to(tl.int8))
 
 
 @triton.jit
@@ -190,6 +256,31 @@ class _TiledL1(torch.autograd.Function):
         return grad_logits, None, None, None, None
 
 
+def _validate_tiled_l1_inputs(logits, target, target_indices, *, max_vocab=None):
+    if not logits.is_cuda or target.device != logits.device:
+        raise ValueError("tiled L1 requires CUDA logits on one device")
+    if logits.dtype != torch.bfloat16:
+        raise ValueError("tiled L1 requires BF16 logits")
+    if logits.ndim < 1 or logits.numel() == 0:
+        raise ValueError("tiled L1 requires nonempty logits with a vocabulary dimension")
+    if max_vocab is not None and logits.shape[-1] > max_vocab:
+        raise ValueError("tiled L1/match requires vocabulary <= 2**24")
+    if target.requires_grad:
+        raise ValueError("tiled L1 requires frozen teacher logits")
+    if logits.dtype != target.dtype or (
+        target_indices is None and logits.shape != target.shape
+    ):
+        raise ValueError("draft and teacher logits must share shape and dtype")
+    if not logits.is_contiguous() or not target.is_contiguous():
+        raise ValueError("tiled L1 requires contiguous logits")
+    if target_indices is not None:
+        if (target.ndim != 2 or target.shape[-1] != logits.shape[-1] or target.shape[0] == 0
+                or target_indices.device != logits.device or target_indices.dtype != torch.int64
+                or target_indices.ndim != 1 or not target_indices.is_contiguous()
+                or target_indices.numel() != logits.numel() // logits.shape[-1]):
+            raise ValueError("indexed teacher requires a nonempty 2D table and one contiguous CUDA int64 index per Draft row")
+
+
 def tiled_l1_from_logits(logits: torch.Tensor, target: torch.Tensor, *,
                          target_indices: torch.Tensor | None = None,
                          _replay_cache: dict | None = None,
@@ -211,25 +302,88 @@ def tiled_l1_from_logits(logits: torch.Tensor, target: torch.Tensor, *,
     teacher softmax. Fully masked or nonfinite teacher rows keep softmax's
     nonfinite normalizers rather than an invented distribution.
     """
-    if not logits.is_cuda or target.device != logits.device:
-        raise ValueError("tiled L1 requires CUDA logits on one device")
-    if logits.dtype != torch.bfloat16:
-        raise ValueError("tiled L1 requires BF16 logits")
-    if logits.ndim < 1 or logits.numel() == 0:
-        raise ValueError("tiled L1 requires nonempty logits with a vocabulary dimension")
-    if target.requires_grad:
-        raise ValueError("tiled L1 requires frozen teacher logits")
-    if logits.dtype != target.dtype or (
-        target_indices is None and logits.shape != target.shape
-    ):
-        raise ValueError("draft and teacher logits must share shape and dtype")
-    if not logits.is_contiguous() or not target.is_contiguous():
-        raise ValueError("tiled L1 requires contiguous logits")
-    if target_indices is not None:
-        if (target.ndim != 2 or target.shape[-1] != logits.shape[-1] or target.shape[0] == 0
-                or target_indices.device != logits.device or target_indices.dtype != torch.int64
-                or target_indices.ndim != 1 or not target_indices.is_contiguous()
-                or target_indices.numel() != logits.numel() // logits.shape[-1]):
-            raise ValueError("indexed teacher requires a nonempty 2D table and one contiguous CUDA int64 index per Draft row")
+    _validate_tiled_l1_inputs(logits, target, target_indices)
     return _TiledL1.apply(logits, target, target_indices, _replay_cache,
                           return_teacher_norm)
+
+
+class _TiledL1AndMatch(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits: torch.Tensor, target: torch.Tensor, indices,
+                replay_cache):
+        vocab = logits.shape[-1]
+        rows = logits.numel() // vocab
+        tiles = triton.cdiv(vocab, _BLOCK)
+        block_tiles = triton.next_power_of_2(tiles)
+        if replay_cache and "match_statistics" in replay_cache:
+            norms, mean, loss, match = replay_cache["match_statistics"]
+            if (loss.shape != logits.shape[:-1] or norms.device != logits.device
+                    or replay_cache.get("vocab_match") != vocab
+                    or match.shape != logits.shape[:-1]):
+                raise ValueError(
+                    "L1 match checkpoint statistics belong to a different head chunk"
+                )
+        else:
+            stats = torch.empty((rows, tiles, 8), device=logits.device,
+                                dtype=torch.float32)
+            norms = torch.empty((rows, 4), device=logits.device, dtype=torch.float32)
+            parts = torch.empty((rows, tiles, 4), device=logits.device,
+                                dtype=torch.float32)
+            loss = torch.empty(logits.shape[:-1], device=logits.device,
+                               dtype=torch.float32)
+            mean = torch.empty((rows, 3), device=logits.device, dtype=torch.float32)
+            match_i8 = torch.empty(logits.shape[:-1], device=logits.device,
+                                   dtype=torch.int8)
+            with torch.cuda.device(logits.device):
+                _stats_match[(rows, tiles)](
+                    logits, target, stats, vocab, tiles, _BLOCK,
+                    indices, target.shape[0] if indices is not None else 0,
+                    debug=indices is not None, enable_fp_fusion=False,
+                )
+                _merge_stats_match[(rows,)](
+                    stats, norms, match_i8, tiles, block_tiles, vocab,
+                    enable_fp_fusion=False,
+                )
+                _partials[(rows, tiles)](
+                    logits, target, norms, parts, vocab, tiles, _BLOCK, indices,
+                    enable_fp_fusion=False,
+                )
+                _merge_partials[(rows,)](
+                    parts, loss, mean, tiles, block_tiles, enable_fp_fusion=False,
+                )
+            match = match_i8.ne(0).view(logits.shape[:-1])
+            if replay_cache is not None:
+                replay_cache["match_statistics"] = (
+                    norms, mean, loss.detach(), match.detach()
+                )
+                replay_cache["vocab_match"] = vocab
+        ctx.save_for_backward(logits, target, norms, mean, indices)
+        ctx.mark_non_differentiable(match)
+        return loss.view_as(loss), match
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, gradient, grad_match):
+        del grad_match
+        logits, target, norms, mean, indices = ctx.saved_tensors
+        vocab = logits.shape[-1]
+        rows = logits.numel() // vocab
+        grad_logits = torch.empty_like(logits)
+        with torch.cuda.device(logits.device):
+            _backward[(rows, triton.cdiv(vocab, _BLOCK))](
+                logits, target, norms, mean, gradient.contiguous(), grad_logits,
+                vocab, _BLOCK, indices, enable_fp_fusion=False,
+            )
+        return grad_logits, None, None, None
+
+
+def tiled_l1_and_match_from_logits(
+    logits: torch.Tensor, target: torch.Tensor, *,
+    target_indices: torch.Tensor | None = None,
+    _replay_cache: dict | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tiled L1 and greedy top-1 match from one shared logits scan."""
+    _validate_tiled_l1_inputs(
+        logits, target, target_indices, max_vocab=_MAX_EXACT_ARGMAX_VOCAB
+    )
+    return _TiledL1AndMatch.apply(logits, target, target_indices, _replay_cache)

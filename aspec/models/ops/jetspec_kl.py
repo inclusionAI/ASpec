@@ -28,6 +28,11 @@ import math
 import torch
 from torch.autograd.function import once_differentiable
 
+from aspec.config.draft_algorithm import (
+    VAT_KD_TEMPERATURE_MAX,
+    VAT_KD_TEMPERATURE_MIN,
+)
+
 try:  # Triton is optional for CPU planning/tests.
     import triton
     import triton.language as tl
@@ -40,6 +45,8 @@ except Exception as exc:  # pragma: no cover - exercised by CPU fallback tests
 
 _BLOCK = 4096
 _STATS = 5
+_MATCH_STATS = 4
+_MAX_EXACT_ARGMAX_VOCAB = 2**24
 
 
 def _triton_unavailable() -> bool:
@@ -50,7 +57,8 @@ if not _triton_unavailable():
 
     @triton.jit(do_not_specialize=["temperature"])
     def _kl_stats(Teacher, Draft, Stats, V: tl.constexpr, TILES: tl.constexpr,
-                  BLOCK: tl.constexpr, temperature):
+                  BLOCK: tl.constexpr, WITH_MATCH: tl.constexpr,
+                  STATS: tl.constexpr, temperature):
         row, tile = tl.program_id(0), tl.program_id(1)
         row = row.to(tl.int64)
         cols = tile * BLOCK + tl.arange(0, BLOCK)
@@ -68,20 +76,37 @@ if not _triton_unavailable():
         # Form the per-element difference before weighting so the merged KL
         # never subtracts two large per-vocabulary sums.
         diff = tl.where(valid, t - d, 0.0)
-        base = (row * TILES + tile) * 5
+        base = (row * TILES + tile) * STATS
         tl.store(Stats + base, mt)
         tl.store(Stats + base + 1, tl.sum(et, 0))
         tl.store(Stats + base + 2, md)
         tl.store(Stats + base + 3, tl.sum(ed, 0))
         tl.store(Stats + base + 4, tl.sum(et * diff, 0))
+        if WITH_MATCH:
+            local = tl.arange(0, BLOCK)
+            d_arg = tile * BLOCK + tl.min(
+                tl.where(valid & (d == md), local, BLOCK), 0
+            )
+            t_arg = tile * BLOCK + tl.min(
+                tl.where(valid & (t == mt), local, BLOCK), 0
+            )
+            # PyTorch argmax treats NaN as larger than every finite value and
+            # returns the first NaN; track its column separately per tile.
+            d_nan = tl.min(tl.where(valid & (d != d), cols, V), 0)
+            t_nan = tl.min(tl.where(valid & (t != t), cols, V), 0)
+            tl.store(Stats + base + 5, d_arg.to(tl.float32))
+            tl.store(Stats + base + 6, t_arg.to(tl.float32))
+            tl.store(Stats + base + 7, d_nan.to(tl.float32))
+            tl.store(Stats + base + 8, t_nan.to(tl.float32))
 
     @triton.jit(do_not_specialize=["temperature"])
-    def _kl_merge(Stats, Norms, Loss, TILES: tl.constexpr, BLOCK: tl.constexpr,
-                  temperature):
+    def _kl_merge(Stats, Norms, Loss, Match, TILES: tl.constexpr,
+                  BLOCK: tl.constexpr, V: tl.constexpr,
+                  WITH_MATCH: tl.constexpr, STATS: tl.constexpr, temperature):
         row = tl.program_id(0).to(tl.int64)
         idx = tl.arange(0, BLOCK)
         mask = idx < TILES
-        base = (row * TILES + idx) * 5
+        base = (row * TILES + idx) * STATS
         inv_t = 1.0 / temperature
         mt = tl.load(Stats + base, mask=mask, other=-float("inf"))
         a = tl.load(Stats + base + 1, mask=mask, other=0.0)
@@ -115,6 +140,19 @@ if not _triton_unavailable():
         tl.store(Norms + row * 4 + 1, total_safe)
         tl.store(Norms + row * 4 + 2, gmd_safe)
         tl.store(Norms + row * 4 + 3, zq_safe)
+        if WITH_MATCH:
+            d_arg = tl.load(Stats + base + 5, mask=mask, other=float(V))
+            t_arg = tl.load(Stats + base + 6, mask=mask, other=float(V))
+            d_nan = tl.load(Stats + base + 7, mask=mask, other=float(V))
+            t_nan = tl.load(Stats + base + 8, mask=mask, other=float(V))
+            d_best = tl.min(tl.where(md == gmd, d_arg, float(V)), 0)
+            t_best = tl.min(tl.where(mt == gmt, t_arg, float(V)), 0)
+            first_d_nan = tl.min(d_nan, 0)
+            first_t_nan = tl.min(t_nan, 0)
+            d_best = tl.where(first_d_nan < V, first_d_nan, d_best)
+            t_best = tl.where(first_t_nan < V, first_t_nan, t_best)
+            match = (d_best == t_best).to(tl.int8)
+            tl.store(Match + row, match)
 
     @triton.jit(do_not_specialize=["temperature"])
     def _kl_backward(Teacher, Draft, Norms, Grad, Dlogits, V: tl.constexpr,
@@ -160,8 +198,7 @@ def use_fused_jetspec_kl(draft_logits, lm_head_weight, projected_dtype,
         and draft_logits.shape[1] == lm_head_weight.shape[0]
         and draft_logits.is_contiguous()
         and draft_logits.numel() > 0
-        and math.isfinite(temperature)
-        and temperature > 0.0
+        and VAT_KD_TEMPERATURE_MIN <= temperature <= VAT_KD_TEMPERATURE_MAX
     )
 
 
@@ -182,30 +219,43 @@ def _validate(draft_logits, target_logits, temperature):
         raise ValueError("tiled JetSpec KL requires contiguous logits")
     if target_logits.requires_grad:
         raise ValueError("tiled JetSpec KL requires frozen teacher logits")
-    if not math.isfinite(temperature) or temperature <= 0.0:
-        raise ValueError("tiled JetSpec KL requires a positive finite temperature")
+    if (not math.isfinite(temperature)
+            or not VAT_KD_TEMPERATURE_MIN <= temperature <= VAT_KD_TEMPERATURE_MAX):
+        raise ValueError(
+            "tiled JetSpec KL requires temperature in "
+            f"[{VAT_KD_TEMPERATURE_MIN:g}, {VAT_KD_TEMPERATURE_MAX:g}]"
+        )
 
 
-def _forward_from_logits(draft_logits, target_logits, temperature):
+def _forward_from_logits(draft_logits, target_logits, temperature,
+                         with_match=False):
     if _triton_unavailable():
         raise RuntimeError("tiled JetSpec KL requires Triton") from _TRITON_IMPORT_ERROR
     rows, vocab = draft_logits.shape
     tiles = triton.cdiv(vocab, _BLOCK)
-    stats = torch.empty((rows, tiles, _STATS), device=draft_logits.device,
+    stats_stride = _STATS + (_MATCH_STATS if with_match else 0)
+    stats = torch.empty((rows, tiles, stats_stride), device=draft_logits.device,
                         dtype=torch.float32)
     norms = torch.empty((rows, 4), device=draft_logits.device, dtype=torch.float32)
     loss = torch.empty((rows,), device=draft_logits.device, dtype=torch.float32)
+    match = (
+        torch.empty((rows,), device=draft_logits.device, dtype=torch.int8)
+        if with_match else None
+    )
     # Triton resolves its stream from the current device, so the launches must
     # run inside the tensors' device context on multi-GPU hosts.
     with torch.cuda.device(draft_logits.device):
         _kl_stats[(rows, tiles)](
-            target_logits, draft_logits, stats, vocab, tiles, _BLOCK, temperature,
-            enable_fp_fusion=False,
+            target_logits, draft_logits, stats, vocab, tiles, _BLOCK,
+            with_match, stats_stride, temperature, enable_fp_fusion=False,
         )
         _kl_merge[(rows,)](
-            stats, norms, loss, tiles, triton.next_power_of_2(tiles), temperature,
-            enable_fp_fusion=False,
+            stats, norms, loss, match if with_match else loss, tiles,
+            triton.next_power_of_2(tiles), vocab, with_match, stats_stride,
+            temperature, enable_fp_fusion=False,
         )
+    if with_match:
+        return loss, norms, match.ne(0)
     return loss, norms
 
 
@@ -242,6 +292,36 @@ class _TiledKL(torch.autograd.Function):
         return dlogits, None, None
 
 
+class _TiledKLAndMatch(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, draft_logits, target_logits, temperature):
+        _validate(draft_logits, target_logits, temperature)
+        if draft_logits.shape[1] > _MAX_EXACT_ARGMAX_VOCAB:
+            raise ValueError("tiled KL/match requires vocabulary <= 2**24")
+        loss, norms, match = _forward_from_logits(
+            draft_logits, target_logits, temperature, with_match=True
+        )
+        ctx.save_for_backward(draft_logits, target_logits, norms)
+        ctx.temperature = temperature
+        ctx.mark_non_differentiable(match)
+        return loss, match
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_loss, grad_match):
+        del grad_match
+        draft_logits, target_logits, norms = ctx.saved_tensors
+        dlogits = _backward_from_logits(
+            draft_logits, target_logits, norms, grad_loss, ctx.temperature
+        )
+        return dlogits, None, None
+
+
 def tiled_forward_kl_from_logits(draft_logits, target_logits, temperature):
     """Per-row forward KL ``T^2 * KL(softmax(t/T) || softmax(d/T))`` on CUDA BF16."""
     return _TiledKL.apply(draft_logits, target_logits, temperature)
+
+
+def tiled_forward_kl_and_match_from_logits(draft_logits, target_logits, temperature):
+    """Tiled forward KL plus greedy top-1 match from one shared logits scan."""
+    return _TiledKLAndMatch.apply(draft_logits, target_logits, temperature)

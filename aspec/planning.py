@@ -34,7 +34,11 @@ from typing import Any, Mapping, Sequence
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from aspec.config.draft_algorithm import DRAFT_ALGORITHMS, DSparkLossRecipe
+from aspec.config.draft_algorithm import (
+    DRAFT_ALGORITHMS,
+    DSparkLossRecipe,
+    validate_vat_kd_temperature,
+)
 from aspec.config.draft_attention import (
     draft_thd_contract,
     resolve_draft_attention,
@@ -206,6 +210,129 @@ def _plain(value: Any) -> Any:
 
 def _select(config: DictConfig, key: str, default: Any = None) -> Any:
     return _plain(OmegaConf.select(config, key, default=default))
+
+
+def _resolved_vat_plan_values(config: DictConfig, family: str) -> dict[str, Any]:
+    kd_weight = _select(config, "training.vat.kd_weight")
+    if kd_weight is None:
+        kd_weight = 1.0 if family == "dflash" else 0.0
+    gamma_key = (
+        "training.dspark_loss_decay_gamma"
+        if family == "dspark"
+        else "training.dflash_loss_decay_gamma"
+    )
+    return {
+        "kd_weight": float(kd_weight),
+        "kd_temperature": float(_select(config, "training.vat.kd_temperature", 2.0)),
+        "accept_head_weight": float(
+            _select(config, "training.vat.accept_head_weight", 1.0)
+        ),
+        "self_cov_weight": float(
+            _select(config, "training.vat.self_cov_weight", 0.0)
+        ),
+        "self_cov_floor": float(
+            _select(config, "training.vat.self_cov_floor", 1.0e-6)
+        ),
+        "chunk_size": int(_select(config, "training.vat.chunk_size", 1024)),
+        "accept_mode": str(_select(config, "training.vat.accept_mode", "greedy")).lower(),
+        "gamma": _select(config, gamma_key),
+    }
+
+
+def _validate_vat_plan_config(
+    config: DictConfig,
+    family: str,
+    raw: Mapping[str, Any],
+    attention: Mapping[str, Any],
+) -> None:
+    dflash_objective = str(
+        _select(config, "training.dflash_loss_objective", "decay")
+    ).lower()
+    dspark_objective = str(
+        _select(config, "training.dspark_loss_objective", "decay")
+    ).lower()
+    if family == "dflash":
+        vat_active = dflash_objective == "vat"
+    elif family == "dspark":
+        vat_active = dspark_objective == "vat"
+    else:
+        vat_active = False
+        if dflash_objective == "vat" or dspark_objective == "vat":
+            raise PlanCompileError("VAT loss objective is implemented for DFlash and DSpark only")
+    if not vat_active:
+        return
+    values = _resolved_vat_plan_values(config, family)
+    if values["accept_mode"] != "greedy":
+        raise PlanCompileError("training.vat.accept_mode must be 'greedy'")
+    for key in ("kd_weight", "kd_temperature", "accept_head_weight",
+                "self_cov_weight", "self_cov_floor"):
+        if not math.isfinite(values[key]):
+            raise PlanCompileError(f"training.vat.{key} must be finite")
+    if values["kd_weight"] < 0 or values["accept_head_weight"] < 0 or values["self_cov_weight"] < 0:
+        raise PlanCompileError("training.vat weights must be non-negative")
+    try:
+        validate_vat_kd_temperature(
+            values["kd_temperature"], label="training.vat.kd_temperature"
+        )
+    except ValueError as exc:
+        raise PlanCompileError(str(exc)) from exc
+    if not 0.0 < values["self_cov_floor"] <= 1.0:
+        raise PlanCompileError("training.vat.self_cov_floor must be in (0, 1]")
+    if values["chunk_size"] < 1:
+        raise PlanCompileError("training.vat.chunk_size must be a positive integer")
+    prediction_start = 1 if family == "dflash" else 0
+    block_size = _select(config, "training.dflash_block_size")
+    if (
+        isinstance(block_size, bool)
+        or not isinstance(block_size, int)
+        or block_size <= prediction_start
+    ):
+        raise PlanCompileError(
+            "VAT requires at least one unknown prediction slot; "
+            f"training.dflash_block_size must be > {prediction_start}"
+        )
+    gamma = values["gamma"]
+    if gamma is not None and (
+        isinstance(gamma, bool)
+        or not isinstance(gamma, (int, float))
+        or not math.isfinite(float(gamma))
+    ):
+        raise PlanCompileError(
+            f"training.{'dspark' if family == 'dspark' else 'dflash'}_loss_decay_gamma "
+            "must be finite or null for VAT"
+        )
+    if _select(config, "training.draft_context_parallel_size", 1) != 1:
+        raise PlanCompileError("VAT Phase 1 supports draft_context_parallel_size=1")
+    if _select(config, "training.dflash_packing", False):
+        raise PlanCompileError("VAT Phase 1 does not support sequence packing")
+    if any((attention.get(kind) or {}).get("training_stage") == "indexer_warmup"
+           for kind in ("csa", "qsa", "dsa")):
+        raise PlanCompileError("VAT does not support CSA/QSA/DSA indexer warmup")
+    if raw.get("mtp_conditioning"):
+        raise PlanCompileError("VAT does not support MTP conditioning")
+    if not _select(config, "inference.store_last_hidden_states", False):
+        label = "DFlash" if family == "dflash" else "DSpark"
+        raise PlanCompileError(
+            f"{label} VAT requires inference.store_last_hidden_states=true"
+        )
+    if family == "dspark":
+        if str(_select(config, "training.dspark_loss_recipe", "deepspec")) != "deepspec":
+            raise PlanCompileError("DSpark VAT supports the deepspec loss recipe only")
+        if _select(config, "training.dspark_confidence_head_alpha", 1.0) != 0:
+            raise PlanCompileError(
+                "DSpark VAT replaces analytic confidence supervision; set "
+                "training.dspark_confidence_head_alpha=0"
+            )
+        if not raw.get("enable_confidence_head", True):
+            raise PlanCompileError("DSpark VAT requires a configured confidence head")
+        if (
+            values["kd_weight"] > 0
+            and _select(config, "training.dspark_l1_loss_alpha") > 0
+        ):
+            raise PlanCompileError(
+                "DSpark VAT KD distillation and L1 distillation are mutually "
+                "exclusive; set dspark_l1_loss_alpha=0 or vat.kd_weight=0"
+            )
 
 
 def _source_record(config_path: str | None, cli_args: Sequence[str] | None) -> dict[str, Any]:
@@ -646,6 +773,7 @@ def _load_draft_descriptor(config: DictConfig) -> dict[str, Any]:
                             for kind in ("csa", "qsa", "dsa"))
         if family != "dspark" or _select(config, "training.dspark_l1_loss_alpha") <= 0 or indexer_warmup:
             raise PlanCompileError("DSpark L1 sampling requires DSpark with positive L1 weight outside indexer warmup")
+    _validate_vat_plan_config(config, family, raw, attention)
     eagle3_target_cache = _select(config, "training.eagle3_target_cache", "lazy")
     eagle3_loss_checkpointing = _select(
         config, "training.eagle3_loss_gradient_checkpointing"
@@ -1713,6 +1841,9 @@ def _workload(
             "block_size": _select(config, "training.dflash_block_size"),
             "num_anchors": _select(config, "training.dspark_num_anchors"),
             "num_target_layers": _select(config, "training.dspark_num_target_layers"),
+            "loss_objective": str(
+                _select(config, "training.dspark_loss_objective", "decay")
+            ).lower(),
             "loss_decay_gamma": _select(config, "training.dspark_loss_decay_gamma"),
             "ce_loss_alpha": _select(config, "training.dspark_ce_loss_alpha"),
             "l1_loss_alpha": _select(config, "training.dspark_l1_loss_alpha"),
@@ -1724,6 +1855,8 @@ def _workload(
         for side in ("target", "draft"):
             for name, default in (("temperature", 1.0), ("top_p", 1.0), ("top_k", -1)):
                 objective[f"l1_{side}_{name}"] = _select(config, f"training.dspark_l1_{side}_{name}", default)
+        if objective["loss_objective"] == "vat":
+            objective["vat"] = _resolved_vat_plan_values(config, family)
     elif family == "medusa":
         objective = {
             "family": "medusa",
@@ -1743,7 +1876,9 @@ def _workload(
             "block_size": _select(config, "training.dflash_block_size"),
             "num_anchors": _select(config, "training.dflash_num_anchors"),
             "num_target_layers": _select(config, "training.dflash_num_target_layers"),
-            "loss_objective": _select(config, "training.dflash_loss_objective"),
+            "loss_objective": str(
+                _select(config, "training.dflash_loss_objective")
+            ).lower(),
             "dpace_alpha": _select(config, "training.dflash_dpace_alpha"),
             "loss_decay_gamma": _select(config, "training.dflash_loss_decay_gamma"),
             "ce_loss_alpha": _select(config, "training.dflash_ce_loss_alpha"),
@@ -1752,6 +1887,8 @@ def _workload(
         if family == "dflash2":
             objective["selector_loss_alpha"] = _select(config, "training.dflash2_selector_loss_alpha")
             objective["selector_objective"] = "experimental_teacher_forced_topk_ce"
+        if objective["loss_objective"] == "vat":
+            objective["vat"] = _resolved_vat_plan_values(config, family)
     if family == "eagle4":
         objective["eagle4"] = draft["eagle4"]
         objective["frozen_parts"] = (["draft_body", "embedding", "lm_head"]

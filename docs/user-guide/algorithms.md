@@ -25,6 +25,12 @@ DSpark defaults to DeepSpec CE/L1/confidence training with a Markov head. Set
 See [DSpark loss recipes](training.md#dspark-loss-recipes) for the masks and reductions.
 DFlash does not use the DSpark auxiliary targets.
 
+Both also accept the optional Verification-Aware Training objective (`dflash_loss_objective=vat`
+or `dspark_loss_objective=vat`) with shared `training.vat.*` knobs. VAT requires target
+`last_hidden_states`, CP1 non-packing execution and the greedy accept mode; DSpark VAT also
+requires `dspark_confidence_head_alpha=0` and the default `deepspec` loss recipe. See
+[evaluation](evaluation.md#verification-aware-training-vat)
+for metric and confidence-head semantics; default decay configs are unchanged.
 Ling targets reuse the same DFlash trainer. `configs/recipes/ling3_tiny_dflash.yaml` binds
 Ling-3.0-tiny's capture layers `[1, 6, 11, 16, 21]`, frozen embedding/head/norm keys, the `ling3`
 template and gMASK 156894; it starts with one Target and two Draft GPUs.

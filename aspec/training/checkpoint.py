@@ -32,6 +32,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from safetensors import safe_open
+from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
 from torch.distributed.checkpoint.stateful import Stateful
 
@@ -50,6 +51,28 @@ def _domino_lambda_horizon(args: Any) -> int | None:
     if not value:
         return None
     return int(value)
+
+
+def _vat_topology_values(args: Any, family: str) -> dict[str, Any]:
+    kd_weight = getattr(args, "vat_kd_weight", None)
+    if kd_weight is None:
+        kd_weight = 1.0 if family == "dflash" else 0.0
+    gamma_key = (
+        "dspark_loss_decay_gamma" if family == "dspark" else "dflash_loss_decay_gamma"
+    )
+    return {
+        "kd_weight": float(kd_weight),
+        "kd_temperature": float(getattr(args, "vat_kd_temperature", 2.0)),
+        "accept_head_weight": float(getattr(args, "vat_accept_head_weight", 1.0)),
+        "self_cov_weight": float(getattr(args, "vat_self_cov_weight", 0.0)),
+        "self_cov_floor": float(getattr(args, "vat_self_cov_floor", 1.0e-6)),
+        "accept_mode": str(getattr(args, "vat_accept_mode", "greedy")).lower(),
+        "gamma": (
+            None
+            if getattr(args, gamma_key, None) is None
+            else float(getattr(args, gamma_key))
+        ),
+    }
 
 
 def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
@@ -103,7 +126,7 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
             topology["training_objective"]["loss_normalization"] = "global_microbatch_mean_v1"
             topology["training_objective"]["lm_head_precision"] = getattr(args, "dspark_lm_head_precision", "bf16")
             topology["training_objective"]["loss_recipe"] = getattr(args, "dspark_loss_recipe", "deepspec")
-            fields += ("confidence_head_alpha",)
+            fields += ("loss_objective", "confidence_head_alpha")
             for side in ("target", "draft"):
                 for name, default in (("temperature", 1.0), ("top_p", 1.0), ("top_k", -1)):
                     key = f"l1_{side}_{name}"
@@ -116,6 +139,14 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
             key = f"{prefix}_{name}"
             if hasattr(args, key):
                 topology["training_objective"][name] = getattr(args, key)
+        if "loss_objective" in topology["training_objective"]:
+            topology["training_objective"]["loss_objective"] = str(
+                topology["training_objective"]["loss_objective"]
+            ).lower()
+        if topology["training_objective"].get("loss_objective") == "vat":
+            topology["training_objective"]["vat"] = _vat_topology_values(
+                args, "dspark" if prefix == "dspark" else "dflash"
+            )
         if args.draft_algorithm == "dflash2":
             topology["training_objective"]["selector_loss_alpha"] = args.dflash2_selector_loss_alpha
             topology["training_objective"]["selector_objective"] = "experimental_teacher_forced_topk_ce"
@@ -238,6 +269,35 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
                 key = f"l1_{side}_{name}"
                 if saved_objective.get(key, default) != getattr(args, f"dspark_{key}", default):
                     raise RuntimeError(f"Exact resume cannot change dspark_{key}; use weights-only initialization")
+    if getattr(args, "draft_algorithm", None) in {"dflash", "dflash2", "dspark"}:
+        prefix = "dspark" if getattr(args, "draft_algorithm", None) == "dspark" else "dflash"
+        saved_objective = (saved_topology or {}).get("training_objective") or {}
+        current_loss_objective = str(
+            getattr(args, f"{prefix}_loss_objective", "decay")
+        ).lower()
+        saved_loss_objective = str(
+            saved_objective.get("loss_objective", "decay")
+        ).lower()
+        if saved_loss_objective != current_loss_objective:
+            raise RuntimeError(
+                f"Exact resume cannot change {prefix}_loss_objective from "
+                f"{saved_loss_objective!r} to {current_loss_objective!r}; "
+                "use continual_training=true for a weights-only new stage."
+            )
+        if current_loss_objective == "vat":
+            saved_vat = saved_objective.get("vat")
+            current_vat = _vat_topology_values(args, prefix)
+            if not isinstance(saved_vat, dict):
+                raise RuntimeError(
+                    "Exact resume requires VAT training_topology; "
+                    "use continual_training=true for a weights-only new stage."
+                )
+            for key, value in current_vat.items():
+                if saved_vat.get(key) != value:
+                    raise RuntimeError(
+                        f"Exact resume cannot change VAT {key}; "
+                        "use continual_training=true for a weights-only new stage."
+                    )
     # Checkpoints predating this option always sampled per physical row.
     # Missing semantic identity must not authorize a switch to per-sample training.
     if (getattr(args, "draft_algorithm", None) in {"dspark", "dflash", "dflash2", "domino", "dspine", "jetspec"}
@@ -422,6 +482,17 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
             **saved_policy, "draft_block_attention": "causal_native_mtp",
         }}
         logger.warning("Normalized legacy native MTP attention label; causal execution is unchanged")
+    saved_objective = saved_topology.get("training_objective")
+    if isinstance(saved_objective, dict) and isinstance(
+        saved_objective.get("loss_objective"), str
+    ):
+        saved_topology = {
+            **saved_topology,
+            "training_objective": {
+                **saved_objective,
+                "loss_objective": saved_objective["loss_objective"].lower(),
+            },
+        }
     mismatches = {
         key: {"checkpoint": value, "current": current_topology.get(key)}
         for key, value in saved_topology.items()
@@ -568,6 +639,30 @@ def prepare_checkpoint_save(checkpoint_dir: str, completed_step: int) -> Path:
             "incomplete prior attempt before retrying"
         ) from exc
     return staging_dir
+
+
+class _ContinualVatHeadLoadPlanner(DefaultLoadPlanner):
+    """Ignore only a missing train-only VAT acceptance head during continual staging."""
+
+    def __init__(self):
+        super().__init__(allow_partial_load=True)
+
+    def create_local_plan(self):
+        plan = super().create_local_plan()
+        metadata = self.metadata
+        missing = sorted(
+            key
+            for key in self.state_dict
+            if metadata is not None and key not in metadata.state_dict_metadata
+        )
+        unexpected = [
+            key for key in missing if "vat_accept_head" not in key.split(".")
+        ]
+        if unexpected:
+            raise RuntimeError(
+                "Missing key in checkpoint state_dict: " + ", ".join(unexpected)
+            )
+        return plan
 
 
 class ModelState(Stateful):
@@ -1215,9 +1310,14 @@ def load(actor: Any) -> dict[str, Any] | None:
     # Load model weights (always)
     model_state = ModelState(actor.model)
     state_dict = {"model_state": model_state}
+    model_planner = _ContinualVatHeadLoadPlanner() if continual_training else None
 
     try:
-        dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
+        dcp.load(
+            state_dict=state_dict,
+            checkpoint_id=str(model_dir),
+            planner=model_planner,
+        )
         logger.info(f"Loaded model from {model_dir}")
     except Exception as e:
         raise RuntimeError(f"Failed to load model from {model_dir}: {e}") from e

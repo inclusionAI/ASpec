@@ -14,8 +14,27 @@
 
 """Algorithm identity for the currently registered Draft architectures."""
 
+import math
 from collections.abc import Mapping
 from enum import StrEnum
+
+VAT_KD_TEMPERATURE_MIN = 1e-6
+VAT_KD_TEMPERATURE_MAX = math.sqrt(3.4028234663852886e38)
+
+
+def validate_vat_kd_temperature(temperature, *, label: str = "VAT kd_temperature") -> float:
+    """Reject temperatures whose FP32 ``1/T`` or ``T**2`` scale can overflow."""
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(float(temperature))
+        or not VAT_KD_TEMPERATURE_MIN <= float(temperature) <= VAT_KD_TEMPERATURE_MAX
+    ):
+        raise ValueError(
+            f"{label} must be finite and in "
+            f"[{VAT_KD_TEMPERATURE_MIN:g}, {VAT_KD_TEMPERATURE_MAX:g}]"
+        )
+    return float(temperature)
 
 
 class DSparkLossRecipe(StrEnum):
