@@ -41,13 +41,14 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from aspec.config.draft_algorithm import DSparkLossRecipe
-from aspec.models.dflash import DFlashModel
+from aspec.models.dflash import DFlashModel, _validate_vat_option_values
 from aspec.models.ops.acceptance import acceptance_components, acceptance_statistics
 from aspec.models.ops.loss import (
     compiled_l1_from_logits,
     speculators_token_losses,
     use_cutedsl_speculators_loss,
     use_sm90_tiled_l1,
+    use_vat_tiled_l1,
 )
 from aspec.models.ops.output_blocks import (
     empty_prediction_terms,
@@ -55,6 +56,13 @@ from aspec.models.ops.output_blocks import (
     output_block_indices,
     prepare_block_layout,
     select_blocks,
+)
+from aspec.models.ops.vat import (
+    chunked_indexed_kl_and_match,
+    chunked_kl_from_logits,
+    chunked_target_nll,
+    chunked_teacher_kl_and_match,
+    vat_self_coverage,
 )
 
 
@@ -93,14 +101,28 @@ class DSparkModel(DFlashModel):
         l1_target_sampling: tuple[float, float, int] = (1.0, 1.0, -1),
         l1_draft_sampling: tuple[float, float, int] = (1.0, 1.0, -1),
         loss_recipe: str = "deepspec",
+        loss_objective: str = "decay",
+        vat_kd_weight: Optional[float] = None,
+        vat_kd_temperature: float = 2.0,
+        vat_accept_head_weight: float = 1.0,
+        vat_self_cov_weight: float = 0.0,
+        vat_self_cov_floor: float = 1.0e-6,
+        vat_chunk_size: int = 1024,
+        vat_accept_mode: str = "greedy",
     ):
-        # Reuse DFlash anchor/mask/noise machinery. The "decay" objective drives
-        # the per-within-block position weighting shared by all DSpark terms.
+        loss_objective = str(loss_objective).lower()
+        if loss_objective not in {"decay", "vat"}:
+            raise ValueError(
+                f"Unknown DSpark loss objective {loss_objective!r}; expected decay or vat"
+            )
+        resolved_vat_kd_weight = 0.0 if vat_kd_weight is None else vat_kd_weight
+        # Reuse DFlash anchor/mask/noise machinery. The objective drives the
+        # per-within-block position weighting shared by all DSpark terms.
         super().__init__(
             draft_model=draft_model,
             block_size=block_size,
             num_anchors=num_anchors,
-            loss_objective="decay",
+            loss_objective=loss_objective,
             dpace_alpha=0.5,
             loss_decay_gamma=loss_decay_gamma,
             attention_backend=attention_backend,
@@ -108,6 +130,14 @@ class DSparkModel(DFlashModel):
             deterministic_anchor_sampling=deterministic_anchor_sampling,
             anchor_seed=anchor_seed,
             anchor_sampling_scope=anchor_sampling_scope,
+            vat_kd_weight=resolved_vat_kd_weight,
+            vat_kd_temperature=vat_kd_temperature,
+            vat_accept_head_weight=vat_accept_head_weight,
+            vat_self_cov_weight=vat_self_cov_weight,
+            vat_self_cov_floor=vat_self_cov_floor,
+            vat_chunk_size=vat_chunk_size,
+            vat_accept_mode=vat_accept_mode,
+            _create_vat_accept_head=False,
         )
         self.fp8_lm_head = None  # Runtime cache bound after the frozen Target weights are loaded.
         self.ce_loss_alpha = float(ce_loss_alpha)
@@ -118,6 +148,34 @@ class DSparkModel(DFlashModel):
         self.loss_recipe = DSparkLossRecipe(loss_recipe)
         if self.loss_recipe == DSparkLossRecipe.SPECULATORS_REDHAT_V1 and self.l1_sampling_enabled:
             raise ValueError("speculators_redhat_v1 requires unfiltered distributions at temperature one")
+        if self.loss_objective == "vat":
+            _validate_vat_option_values(
+                kd_weight=self.vat_kd_weight,
+                kd_temperature=self.vat_kd_temperature,
+                accept_head_weight=self.vat_accept_head_weight,
+                self_cov_weight=self.vat_self_cov_weight,
+                self_cov_floor=self.vat_self_cov_floor,
+                chunk_size=self.vat_chunk_size,
+                accept_mode=self.vat_accept_mode,
+            )
+            if self.loss_recipe != DSparkLossRecipe.DEEPSPEC:
+                raise ValueError(
+                    "DSpark VAT supports the deepspec loss recipe only"
+                )
+            if getattr(draft_model, "confidence_head", None) is None:
+                raise ValueError("DSpark VAT requires a configured confidence head")
+            if self.confidence_head_alpha != 0:
+                raise ValueError(
+                    "DSpark VAT replaces analytic confidence supervision; set "
+                    "dspark_confidence_head_alpha=0"
+                )
+            if self.vat_kd_weight > 0 and self.l1_loss_alpha > 0:
+                raise ValueError(
+                    "DSpark VAT KD distillation and L1 distillation are mutually "
+                    "exclusive; set dspark_l1_loss_alpha=0 or vat.kd_weight=0"
+                )
+            if self.vat_accept_head_weight <= 0:
+                draft_model.confidence_head.requires_grad_(False)
         self.l1_loss_backend = None
         self.l1_kernel_invocations = {}
         self._use_l1_kernel_optimizations = True
@@ -165,7 +223,8 @@ class DSparkModel(DFlashModel):
         # The confidence head regresses onto an accept rate derived from the
         # verifier distribution, so the L1 weight alone does not cover it.
         return (
-            self.loss_recipe == DSparkLossRecipe.SPECULATORS_REDHAT_V1
+            self.loss_objective == "vat"
+            or self.loss_recipe == DSparkLossRecipe.SPECULATORS_REDHAT_V1
             or super().uses_target_distribution
             or (self.draft_model.confidence_head is not None and self.confidence_head_alpha > 0)
         )
@@ -227,6 +286,12 @@ class DSparkModel(DFlashModel):
         bsz, seq_len = input_ids.shape
         device = input_ids.device
         self._prepared_output_counts = None
+        self._validate_vat_forward_inputs(
+            ctx_doc_ids=ctx_doc_ids,
+            packed_context_positions=packed_context_positions,
+            packed_document_lengths=packed_document_lengths,
+        )
+        vat_mode = self.loss_objective == "vat"
 
         router_logits = []
         csa_losses = []
@@ -294,6 +359,10 @@ class DSparkModel(DFlashModel):
 
         decay_weight_mask = eval_mask * self._decay_weights(device)
         local_den = decay_weight_mask.sum()
+        if vat_mode:
+            vat_weight_mask = torch.zeros_like(eval_mask)
+            decay_weight_mask = eval_mask
+            local_den = None
 
         if warmup_kind is not None:
             if warmup_kind == "csa":
@@ -412,6 +481,7 @@ class DSparkModel(DFlashModel):
             and self.draft_context_parallel_size == 1
             and last_hidden_states.shape[1] == seq_len
             and seq_len <= cache_tokens
+            and (not vat_mode or bsz * seq_len <= self.vat_chunk_size)
             and seq_len < 2 * (sum(counts) - counts[largest_chunk]) * self.block_size
         )
         # Choose which projections to retain, never change execution order or
@@ -441,9 +511,15 @@ class DSparkModel(DFlashModel):
                 and self.draft_context_parallel_size == 1
                 and last_hidden_states.shape[1] == seq_len
                 and bsz * seq_len <= context_budget
+                and (not vat_mode or bsz * seq_len <= self.vat_chunk_size)
                 and seq_len < sum(counts) * self.block_size
             )
         cached_chunks = context_chunks if use_context else regular_chunks
+        if vat_mode:
+            cached_chunks = {
+                index for index in cached_chunks
+                if bsz * counts[index] * self.block_size <= self.vat_chunk_size
+            }
         context_teacher = None
         if use_context:
             context_teacher = F.linear(
@@ -461,16 +537,32 @@ class DSparkModel(DFlashModel):
                 empty_terms = empty_prediction_terms(
                     hidden_4d[:, start:stop],
                     (self.draft_model.markov_head,
-                     self.draft_model.confidence_head if self.confidence_head_alpha > 0 else None),
+                     self.draft_model.confidence_head
+                     if (self.confidence_head_alpha > 0
+                         or (vat_mode and self.vat_accept_head_weight > 0)) else None),
                 )
-                head_terms.append((*empty_terms, hidden_4d.new_zeros(
-                    (2, self.block_size + 1), dtype=torch.float32,
-                )))
+                if vat_mode:
+                    head_terms.append((
+                        *empty_terms,
+                        eval_mask.new_zeros((2, self.block_size + 1), dtype=torch.float32),
+                        hidden_4d.new_zeros((), dtype=torch.float32),
+                        hidden_4d.new_zeros((), dtype=torch.float32),
+                        hidden_4d.new_zeros((), dtype=torch.float32),
+                        eval_mask.new_zeros((eval_mask.shape[0], stop - start,
+                                             self.block_size)),
+                        hidden_4d.new_zeros((), dtype=torch.float32),
+                        hidden_4d.new_zeros((), dtype=torch.float32),
+                    ))
+                else:
+                    head_terms.append((*empty_terms, hidden_4d.new_zeros(
+                        (2, self.block_size + 1), dtype=torch.float32,
+                    )))
                 continue
             values = (hidden_4d[:, start:stop], target_ids[:, start:stop],
                       prev_token_ids[:, start:stop], lm_head_weight,
                       aligned_hidden[:, start:stop] if aligned_hidden is not None else None,
-                      eval_mask[:, start:stop], decay_weight_mask[:, start:stop])
+                      eval_mask[:, start:stop],
+                      (eval_mask if vat_mode else decay_weight_mask)[:, start:stop])
             selection = output_block_indices(block_keep_mask[:, start:stop], counts[chunk])
             if selection is not None:
                 values = tuple(value if value is None or index == 3 else select_blocks(value, selection)
@@ -502,8 +594,9 @@ class DSparkModel(DFlashModel):
             if conf_weights is not None and selection is not None:
                 conf_weights = select_blocks(conf_weights, selection)
             values = (*values, cached_teacher, cached_draft, cached_positions, loss_cache, conf_weights)
+            terms_fn = self._vat_prediction_terms if vat_mode else self._prediction_terms
             if checkpoint_heads:
-                terms = checkpoint(self._prediction_terms, *values,
+                terms = checkpoint(terms_fn, *values,
                                    use_reentrant=False, preserve_rng_state=False)
             elif (speculators and n_blocks <= chunk_size and bsz == 1 and cached_teacher is None
                   and self._reuse_head_projections and self._reuse_context_teacher_projection
@@ -514,18 +607,51 @@ class DSparkModel(DFlashModel):
                     positions = select_blocks(positions, selection)
                 terms = self._prediction_terms(*values, teacher_context=(last_hidden_states, positions))
             else:
-                terms = self._prediction_terms(*values)
+                terms = terms_fn(*values)
             head_terms.append(terms)
-        ce_num, distance_num, conf_num, ce_position_sum, correct_position_sum, acceptance_totals = (
-            sum(parts[1:], parts[0]) for parts in zip(*head_terms, strict=True)
-        )
+            if vat_mode:
+                chunk_weights = terms[9]
+                if selection is None:
+                    vat_weight_mask[:, start:stop] = chunk_weights.to(vat_weight_mask.dtype)
+                else:
+                    vat_weight_mask[:, start:stop].scatter_(
+                        1,
+                        selection.unsqueeze(-1).expand(
+                            -1, -1, self.block_size
+                        ),
+                        chunk_weights.to(vat_weight_mask.dtype),
+                    )
+        if vat_mode:
+            decay_weight_mask = vat_weight_mask
+            local_den = decay_weight_mask.sum()
+            ce_num, distance_num, conf_num, ce_position_sum, correct_position_sum, acceptance_totals = (
+                sum(parts[1:], parts[0])
+                for parts in zip(*(term[:6] for term in head_terms), strict=True)
+            )
+        else:
+            ce_num, distance_num, conf_num, ce_position_sum, correct_position_sum, acceptance_totals = (
+                sum(parts[1:], parts[0]) for parts in zip(*head_terms, strict=True)
+            )
 
         # The trainer reduces the denominator across ranks for this microbatch.
-        loss_numerator = (
-            self.ce_loss_alpha * ce_num
-            + self.l1_loss_alpha * distance_num
-            + self.confidence_head_alpha * conf_num
-        )
+        if vat_mode:
+            kd_total = sum(term[6] for term in head_terms)
+            cov_total = sum(term[7] for term in head_terms)
+            mean_acc_num = sum(term[10] for term in head_terms)
+            mean_acc_den = sum(term[11] for term in head_terms)
+            loss_numerator = (
+                self.ce_loss_alpha * ce_num
+                + self.l1_loss_alpha * distance_num
+                + self.vat_accept_head_weight * conf_num
+                + self.vat_kd_weight * kd_total
+                + self.vat_self_cov_weight * cov_total
+            )
+        else:
+            loss_numerator = (
+                self.ce_loss_alpha * ce_num
+                + self.l1_loss_alpha * distance_num
+                + self.confidence_head_alpha * conf_num
+            )
         moe_numerator, moe_components = self._moe_training_loss(
             router_logits, decay_weight_mask, local_den,
         )
@@ -554,7 +680,17 @@ class DSparkModel(DFlashModel):
             **qsa_components,
             **dsa_components,
         }
-        if aligned_hidden is not None:
+        if vat_mode:
+            loss_components.update({
+                "vat/kd_loss": (kd_total.detach(), component_denominator),
+                "vat/accept_loss": (conf_num.detach(), component_denominator),
+                "vat/self_cov_loss": (cov_total.detach(), component_denominator),
+                "vat/mean_accepted": (
+                    mean_acc_num.detach(), mean_acc_den.detach()
+                ),
+            })
+        # VAT without L1 has no distribution-overlap observation to report.
+        if aligned_hidden is not None and (not vat_mode or self.l1_loss_alpha > 0):
             observations = acceptance_components(acceptance_totals)
             if self.mtp_conditioning:
                 observations = {
@@ -726,3 +862,285 @@ class DSparkModel(DFlashModel):
                 )
             )
         return ce_num, distance_num, conf_num, position_loss, position_correct, acceptance_totals
+
+    def _flatten_cached_teacher_targets(self, cached_target_logits, cached_target_positions):
+        batch, context, vocab = cached_target_logits.shape
+        positions = cached_target_positions.to(
+            device=cached_target_logits.device, dtype=torch.int64
+        )
+        target_indices = positions.reshape(-1)
+        if batch > 1:
+            offsets = torch.arange(
+                batch, device=target_indices.device, dtype=torch.int64
+            ) * context
+            target_indices = (
+                positions.flatten(1) + offsets[:, None]
+            ).reshape(-1)
+        return cached_target_logits.view(-1, vocab), target_indices
+
+    def _vat_prediction_terms(
+        self, hidden, target_ids, prev_ids, head_weight, aligned_target_hidden,
+        eval_mask, weights, cached_target_logits=None, cached_draft_logits=None,
+        cached_target_positions=None, loss_cache=None, confidence_weights=None,
+    ):
+        """VAT-weighted DSpark head terms for one bounded block slice."""
+        if aligned_target_hidden is None and cached_target_logits is None:
+            raise ValueError(
+                "DSpark VAT requires target last_hidden_states or precomputed "
+                "teacher logits"
+            )
+        logits = (cached_draft_logits if cached_draft_logits is not None
+                  else self._project_draft(hidden, head_weight))
+        if self.draft_model.markov_head is not None:
+            logits = self.draft_model.markov_head.apply_block_logits(logits, token_ids=prev_ids)
+        vocab = logits.shape[-1]
+        logits_flat = logits.reshape(-1, vocab)
+
+        indexed_teacher = (
+            not self.l1_sampling_enabled
+            and self.l1_loss_alpha > 0
+            and self._use_l1_kernel_optimizations
+            and cached_target_positions is not None
+            and cached_target_logits is not None
+            and use_vat_tiled_l1(logits, cached_target_logits, True)
+        )
+        target_indices = None
+        tiled_teacher = None
+        l1 = None
+        match = None
+        target_rows = None
+        kl_rows = None
+        if indexed_teacher:
+            tiled_teacher, target_indices = self._flatten_cached_teacher_targets(
+                cached_target_logits, cached_target_positions
+            )
+            from aspec.models.ops.tiled_l1 import tiled_l1_and_match_from_logits
+
+            l1, match = tiled_l1_and_match_from_logits(
+                logits,
+                tiled_teacher,
+                target_indices=target_indices,
+                _replay_cache=loss_cache,
+            )
+            match = match.view(logits.shape[:-1])
+            self.l1_loss_backend = "tiled_fp32"
+            self.l1_kernel_invocations["indexed_match_tiled_fp32"] = (
+                self.l1_kernel_invocations.get("indexed_match_tiled_fp32", 0) + 1
+            )
+            target_rows = None
+        elif self.l1_loss_alpha > 0:
+            if cached_target_positions is not None:
+                positions = cached_target_positions.flatten(1).unsqueeze(-1)
+                target_rows = cached_target_logits.gather(
+                    1, positions.expand(-1, -1, vocab)
+                ).view_as(logits).reshape(-1, vocab)
+            elif cached_target_logits is not None:
+                target_rows = cached_target_logits.reshape(-1, vocab)
+            else:
+                target_rows = F.linear(
+                    aligned_target_hidden.reshape(-1, aligned_target_hidden.shape[-1]),
+                    head_weight,
+                )
+            if not self.l1_sampling_enabled:
+                target_view = target_rows.view_as(logits)
+                if (
+                    self._use_l1_kernel_optimizations
+                    and use_vat_tiled_l1(logits, target_view)
+                ):
+                    from aspec.models.ops.tiled_l1 import tiled_l1_and_match_from_logits
+
+                    l1, match = tiled_l1_and_match_from_logits(
+                        logits, target_view, _replay_cache=loss_cache
+                    )
+                    match = match.view(logits.shape[:-1])
+                    self.l1_loss_backend = "tiled_fp32"
+                    self.l1_kernel_invocations["match_tiled_fp32"] = (
+                        self.l1_kernel_invocations.get("match_tiled_fp32", 0) + 1
+                    )
+            if match is None:
+                teacher_top1 = target_rows.argmax(-1).view(logits.shape[:-1])
+                match = logits.detach().argmax(-1) == teacher_top1
+        else:
+            # KD and accept-only VAT paths must not expand whole query teacher logits.
+            visible_active = (
+                eval_mask.reshape(-1) > 0.5
+            ).nonzero(as_tuple=False).flatten()
+            if cached_target_positions is not None and cached_target_logits is not None:
+                if self.vat_kd_weight > 0:
+                    teacher_table, target_indices = self._flatten_cached_teacher_targets(
+                        cached_target_logits, cached_target_positions
+                    )
+                    kl_rows, match_rows = chunked_indexed_kl_and_match(
+                        logits_flat,
+                        teacher_table,
+                        target_indices,
+                        temperature=self.vat_kd_temperature,
+                        chunk_rows=self.vat_chunk_size,
+                        active=visible_active,
+                    )
+                    match = match_rows.view(logits.shape[:-1])
+                else:
+                    teacher_top1_table = cached_target_logits.argmax(-1)
+                    positions = cached_target_positions.to(
+                        device=teacher_top1_table.device, dtype=torch.int64
+                    )
+                    teacher_top1 = torch.gather(
+                        teacher_top1_table,
+                        1,
+                        positions.reshape(teacher_top1_table.shape[0], -1),
+                    ).view_as(eval_mask)
+                    match = logits.detach().argmax(-1) == teacher_top1
+            elif cached_target_logits is not None:
+                if self.vat_kd_weight > 0:
+                    target_rows = cached_target_logits.reshape(-1, vocab)
+                    kl_rows = chunked_kl_from_logits(
+                        logits_flat,
+                        target_rows,
+                        temperature=self.vat_kd_temperature,
+                        chunk_rows=self.vat_chunk_size,
+                        active=visible_active,
+                    )
+                match = (
+                    logits.detach().argmax(-1)
+                    == cached_target_logits.argmax(-1).view_as(eval_mask)
+                )
+            else:
+                kl_rows, match_rows = chunked_teacher_kl_and_match(
+                    logits_flat,
+                    aligned_target_hidden.reshape(-1, aligned_target_hidden.shape[-1]),
+                    head_weight,
+                    temperature=self.vat_kd_temperature,
+                    chunk_rows=self.vat_chunk_size,
+                    active=visible_active,
+                    compute_kl=self.vat_kd_weight > 0,
+                )
+                match = match_rows.view(logits.shape[:-1])
+        accepted, vis_prefix = self.vat_objective.accepted(match, eval_mask)
+        vat_weights = self.vat_objective.weights(accepted, dtype=eval_mask.dtype)
+        objective_weights = eval_mask * vat_weights
+        flat_weights = objective_weights.reshape(-1)
+        total_weight = flat_weights.sum()
+
+        ce = F.cross_entropy(
+            logits_flat, target_ids.reshape(-1), reduction="none"
+        ).view_as(objective_weights)
+        ce_num = (ce * objective_weights).sum()
+        l1_num = logits.new_zeros((), dtype=torch.float32)
+        accept_rate = None
+        if self.l1_loss_alpha > 0:
+            if l1 is None:
+                target_view = target_rows.view_as(logits)
+                if (
+                    self._use_l1_kernel_optimizations
+                    and not self.l1_sampling_enabled
+                    and use_sm90_tiled_l1(logits, target_view)
+                ):
+                    from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
+
+                    l1 = tiled_l1_from_logits(
+                        logits,
+                        target_view,
+                        _replay_cache=loss_cache,
+                    )
+                    self.l1_loss_backend = "tiled_fp32"
+                    self.l1_kernel_invocations["tiled_fp32"] = (
+                        self.l1_kernel_invocations.get("tiled_fp32", 0) + 1
+                    )
+                else:
+                    l1 = (
+                        compiled_l1_from_logits(
+                            logits, target_view, *self.l1_sampling
+                        )
+                        if self.l1_sampling_enabled
+                        else compiled_l1_from_logits(logits, target_view)
+                    )
+                    self.l1_loss_backend = "torch_compiled"
+            l1_num = (l1 * objective_weights).sum()
+            accept_rate = (1.0 - 0.5 * l1).clamp(0.0, 1.0)
+
+        kd_num = logits.new_zeros((), dtype=torch.float32)
+        if self.vat_kd_weight > 0:
+            if kl_rows is None:
+                if target_rows is None:
+                    raise RuntimeError(
+                        "DSpark VAT KD requires teacher logits or bounded projection"
+                    )
+                active_rows = (
+                    objective_weights.reshape(-1) > 0
+                ).nonzero(as_tuple=False).flatten()
+                kl_rows = chunked_kl_from_logits(
+                    logits_flat,
+                    target_rows,
+                    temperature=self.vat_kd_temperature,
+                    chunk_rows=self.vat_chunk_size,
+                    active=active_rows,
+                )
+            kd_num = (kl_rows * flat_weights).sum()
+
+        conf_num = logits.new_zeros((), dtype=torch.float32)
+        if self.draft_model.confidence_head is not None:
+            conf_grad_enabled = self.vat_accept_head_weight > 0
+            with torch.set_grad_enabled(
+                torch.is_grad_enabled() and conf_grad_enabled
+            ):
+                if self.draft_model.confidence_head_with_markov:
+                    # Keep the two embedding backward reductions independent. Sharing
+                    # this lookup changes BF16 scatter/add rounding for repeated IDs.
+                    prev_emb = self.draft_model.markov_head.get_prev_embeddings(
+                        prev_ids
+                    ).to(hidden.dtype)
+                    conf_features = torch.cat([hidden, prev_emb], dim=-1)
+                else:
+                    conf_features = hidden
+                prediction = self.draft_model.confidence_head(conf_features).float()
+                labels = match.float()
+                supervision = self.vat_objective.accept_supervision(vis_prefix, accepted)
+                accept_mask = objective_weights * supervision.to(objective_weights.dtype)
+                conf_bce = F.binary_cross_entropy_with_logits(
+                    prediction, labels, reduction="none"
+                )
+                conf_num = (conf_bce * accept_mask).sum()
+
+        cov_num = logits.new_zeros((), dtype=torch.float32)
+        if self.vat_self_cov_weight > 0:
+            positions = torch.arange(self.block_size, device=logits.device)
+            relative = (positions - self.prediction_start).clamp_min(0)
+            tail = vis_prefix & (relative.unsqueeze(0) >= accepted.unsqueeze(-1))
+            tail = tail & (eval_mask > 0.5)
+            cov_rows = tail.reshape(-1).nonzero(as_tuple=False).flatten()
+            nll_rows = chunked_target_nll(
+                logits_flat,
+                target_ids.reshape(-1),
+                active=cov_rows,
+                floor=self.vat_self_cov_floor,
+                chunk_rows=self.vat_chunk_size,
+            )
+            nll = nll_rows.view(logits.shape[:-1])
+            coverage = vat_self_coverage(nll, tail)
+            cov_num = (coverage * objective_weights).sum()
+
+        with torch.no_grad():
+            correct = (logits.argmax(-1) == target_ids) & (eval_mask > 0.5)
+            position_loss = (ce * eval_mask).sum((0, 1))
+            position_correct = correct.float().sum((0, 1))
+            if accept_rate is not None:
+                acceptance_totals = F.pad(
+                    acceptance_statistics(
+                        accept_rate[..., self.prediction_start:],
+                        eval_mask[..., self.prediction_start:],
+                    ),
+                    (self.prediction_start, 0),
+                )
+            else:
+                acceptance_totals = logits.new_zeros(
+                    (2, self.block_size + 1), dtype=torch.float32
+                )
+            valid_blocks = vis_prefix.any(dim=-1)
+            mean_accepted_num = (accepted.float() * valid_blocks.float()).sum()
+            mean_accepted_den = valid_blocks.sum().float()
+        return (
+            ce_num, l1_num, conf_num, position_loss, position_correct,
+            acceptance_totals, kd_num, cov_num, total_weight,
+            objective_weights.detach(), mean_accepted_num.detach(),
+            mean_accepted_den.detach(),
+        )

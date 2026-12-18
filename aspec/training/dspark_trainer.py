@@ -46,6 +46,7 @@ class DSparkTrainer(DFlashTrainer):
 
     _draft_config_class = DSparkConfig
     _extra_loss_component_keys = ["ce_loss", "l1_loss", "confidence_loss"]
+    _default_vat_kd_weight = 0.0
 
     def __init__(self, args: Namespace):
         super().__init__(args)
@@ -54,6 +55,9 @@ class DSparkTrainer(DFlashTrainer):
         self.block_size = getattr(args, "dflash_block_size", 7)
         self.num_anchors = getattr(args, "dspark_num_anchors", 512)
         self.num_target_layers = getattr(args, "dspark_num_target_layers", 5)
+        self.loss_objective = str(
+            getattr(args, "dspark_loss_objective", "decay")
+        ).lower()
         self.loss_decay_gamma = getattr(args, "dspark_loss_decay_gamma", 4.0)
         self.ce_loss_alpha = getattr(args, "dspark_ce_loss_alpha", 0.1)
         self.l1_loss_alpha = getattr(args, "dspark_l1_loss_alpha", 0.9)
@@ -67,6 +71,16 @@ class DSparkTrainer(DFlashTrainer):
             *(f"accept_rate@{index}" for index in range(self.block_size)),
             "tau_probabilistic",
         ]
+        if self.loss_objective == "vat":
+            self._extra_loss_component_keys = [
+                *self._extra_loss_component_keys,
+                *[
+                    key for key in (
+                        "vat/kd_loss", "vat/accept_loss",
+                        "vat/self_cov_loss", "vat/mean_accepted",
+                    ) if key not in self._extra_loss_component_keys
+                ],
+            ]
 
     # ------------------------------------------------------------------
     # Build hooks (override DFlashTrainer's defaults)
@@ -138,4 +152,12 @@ class DSparkTrainer(DFlashTrainer):
             draft_context_parallel_size=getattr(
                 self.args, "draft_context_parallel_size", 1
             ),
+            loss_objective=getattr(self, "loss_objective", "decay"),
+            vat_kd_weight=getattr(self, "vat_kd_weight", self._default_vat_kd_weight),
+            vat_kd_temperature=getattr(self, "vat_kd_temperature", 2.0),
+            vat_accept_head_weight=getattr(self, "vat_accept_head_weight", 1.0),
+            vat_self_cov_weight=getattr(self, "vat_self_cov_weight", 0.0),
+            vat_self_cov_floor=getattr(self, "vat_self_cov_floor", 1.0e-6),
+            vat_chunk_size=getattr(self, "vat_chunk_size", 1024),
+            vat_accept_mode=getattr(self, "vat_accept_mode", "greedy"),
         )

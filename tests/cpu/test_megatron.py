@@ -116,19 +116,31 @@ def test_megatron_fails_closed_before_process_launch(overrides, message):
         validate_megatron_execution(settings(**overrides), {"family": "dspark"})
 
 
-@pytest.mark.parametrize("alpha", [0.0, 1.0])
-def test_megatron_freezes_disabled_confidence_head(monkeypatch, alpha):
+@pytest.mark.parametrize(
+    "alpha,objective,vat_weight,expected",
+    [
+        (0.0, "decay", 0.0, False),
+        (1.0, "decay", 0.0, True),
+        (0.0, "vat", 1.0, True),
+        (0.0, "vat", 0.0, False),
+    ],
+)
+def test_megatron_freezes_disabled_confidence_head(
+    monkeypatch, alpha, objective, vat_weight, expected
+):
     from aspec.training.dspark_trainer import DSparkTrainer
     from aspec.training.megatron_trainer import MegatronDSparkTrainer
 
     trainer = object.__new__(MegatronDSparkTrainer)
     trainer.confidence_head_alpha = alpha
+    trainer.loss_objective = objective
+    trainer.vat_accept_head_weight = vat_weight
     draft = torch.nn.Module()
     draft.confidence_head = torch.nn.Linear(2, 1)
     draft.markov_head = torch.nn.Linear(2, 2)
 
     def build_wrapper(_trainer, model):
-        assert all(p.requires_grad == (alpha > 0) for p in model.confidence_head.parameters())
+        assert all(p.requires_grad == expected for p in model.confidence_head.parameters())
         assert all(p.requires_grad for p in model.markov_head.parameters())
         return SimpleNamespace(_sample_anchor_positions=lambda: None)
 

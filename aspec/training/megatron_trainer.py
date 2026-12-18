@@ -68,7 +68,15 @@ class MegatronDSparkTrainer(DSparkTrainer):
 
     def _build_training_wrapper(self, draft_model):
         # Core DDP expects gradient-ready hooks for every trainable bucket member.
-        if draft_model.confidence_head is not None and self.confidence_head_alpha <= 0:
+        vat_acceptance_trainable = (
+            getattr(self, "loss_objective", "decay") == "vat"
+            and getattr(self, "vat_accept_head_weight", 1.0) > 0
+        )
+        if (
+            draft_model.confidence_head is not None
+            and self.confidence_head_alpha <= 0
+            and not vat_acceptance_trainable
+        ):
             draft_model.confidence_head.requires_grad_(False)
         wrapper = super()._build_training_wrapper(draft_model)
         sample = wrapper._sample_anchor_positions
