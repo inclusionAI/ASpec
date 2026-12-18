@@ -1263,6 +1263,19 @@ def test_doctor_checks_vat_last_hidden_feature_config(tmp_path, monkeypatch):
     assert not out["checks"][0]["ok"]
     assert any("store_last_hidden_states" in error for error in out["errors"])
 
+    interpolated_enabled = tmp_path / "interpolated_enabled.yaml"
+    interpolated_enabled.write_text(
+        "training:\n"
+        "  dspark_loss_objective: vat\n"
+        "inference:\n"
+        "  target_prefill_memory_optimized: true\n"
+        "  store_last_hidden_states: ${inference.target_prefill_memory_optimized}\n"
+    )
+    out = result()
+    check_vat_feature_config(out, interpolated_enabled)
+    assert out["checks"][0]["ok"]
+    assert not out["errors"]
+
     prenorm = tmp_path / "prenorm.yaml"
     prenorm.write_text(
         "training:\n"

@@ -72,20 +72,21 @@ def check_vat_feature_config(result, config_path):
 
     try:
         file_config = OmegaConf.load(str(config_path))
-        inference = OmegaConf.merge(
-            OmegaConf.structured(InferenceConfig),
-            file_config.get("inference") or {},
+        config = OmegaConf.merge(
+            OmegaConf.create({"inference": OmegaConf.structured(InferenceConfig)}),
+            file_config,
         )
     except Exception as exc:
         result["errors"].append(f"config: {exc}")
         return
-    training = file_config.get("training") or {}
+    training = config.get("training") or {}
     objectives = {
         str(training.get(key, "decay")).lower()
         for key in ("dflash_loss_objective", "dspark_loss_objective")
     }
     if "vat" not in objectives:
         return
+    inference = config.inference
     enabled = bool(inference.store_last_hidden_states)
     engine = str(inference.inference_engine_type)
     prenorm_value = inference.last_hidden_states_prenorm
