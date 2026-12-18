@@ -1457,6 +1457,13 @@ class DFlashModel(nn.Module):
         binary_eval_mask = weight_mask.view(-1)
 
         # 9. Per-token objective, algorithm-specific logits and reporting values.
+        if self.loss_objective == "vat" and (
+            (last_hidden_states is not None and last_hidden_states.requires_grad)
+            or lm_head_weight.requires_grad
+        ):
+            raise ValueError(
+                "VAT teacher projection requires frozen hidden states and head weight"
+            )
         training_loss_args = {
             "logits": logits,
             "draft_hidden": draft_hidden,

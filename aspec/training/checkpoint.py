@@ -145,8 +145,10 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
         if "loss_objective" in topology["training_objective"]:
             topology["training_objective"]["loss_objective"] = str(
                 topology["training_objective"]["loss_objective"]
-            ).lower()
-        if topology["training_objective"].get("loss_objective") == "vat":
+            )
+        if str(
+            topology["training_objective"].get("loss_objective", "")
+        ).lower() == "vat":
             topology["training_objective"]["vat"] = _vat_topology_values(
                 args, "dspark" if prefix == "dspark" else "dflash"
             )
@@ -485,17 +487,22 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
             **saved_policy, "draft_block_attention": "causal_native_mtp",
         }}
         logger.warning("Normalized legacy native MTP attention label; causal execution is unchanged")
-    saved_objective = saved_topology.get("training_objective")
-    if isinstance(saved_objective, dict) and isinstance(
-        saved_objective.get("loss_objective"), str
-    ):
-        saved_topology = {
-            **saved_topology,
-            "training_objective": {
-                **saved_objective,
-                "loss_objective": saved_objective["loss_objective"].lower(),
-            },
-        }
+    def with_casefolded_objective(topology):
+        objective = topology.get("training_objective")
+        if isinstance(objective, dict) and isinstance(
+            objective.get("loss_objective"), str
+        ):
+            return {
+                **topology,
+                "training_objective": {
+                    **objective,
+                    "loss_objective": objective["loss_objective"].lower(),
+                },
+            }
+        return topology
+
+    saved_topology = with_casefolded_objective(saved_topology)
+    current_topology = with_casefolded_objective(current_topology)
     mismatches = {
         key: {"checkpoint": value, "current": current_topology.get(key)}
         for key, value in saved_topology.items()

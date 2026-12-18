@@ -68,22 +68,27 @@ def check_vat_feature_config(result, config_path):
     """Check VAT's target last-hidden feature prerequisites in a run config."""
     from omegaconf import OmegaConf
 
+    from aspec.config.inference_config import InferenceConfig
+
     try:
-        config = OmegaConf.load(str(config_path))
+        file_config = OmegaConf.load(str(config_path))
+        inference = OmegaConf.merge(
+            OmegaConf.structured(InferenceConfig),
+            file_config.get("inference") or {},
+        )
     except Exception as exc:
         result["errors"].append(f"config: {exc}")
         return
-    training = config.get("training") or {}
+    training = file_config.get("training") or {}
     objectives = {
         str(training.get(key, "decay")).lower()
         for key in ("dflash_loss_objective", "dspark_loss_objective")
     }
     if "vat" not in objectives:
         return
-    inference = config.get("inference") or {}
-    enabled = bool(inference.get("store_last_hidden_states", True))
-    engine = str(inference.get("inference_engine_type", "sgl"))
-    prenorm_value = inference.get("last_hidden_states_prenorm")
+    enabled = bool(inference.store_last_hidden_states)
+    engine = str(inference.inference_engine_type)
+    prenorm_value = inference.last_hidden_states_prenorm
     prenorm = bool(engine == "vllm") if prenorm_value is None else bool(prenorm_value)
     normalization = ", trainer applies verifier_norm" if prenorm else ""
     result["checks"].append({

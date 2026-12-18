@@ -240,6 +240,26 @@ def test_dflash_vat_l1_reuses_teacher_logits(monkeypatch, kd_weight):
     assert torch.isfinite(model.vat_accept_head.weight.grad).all()
 
 
+@pytest.mark.parametrize("trainable_input", ["hidden", "weight"])
+def test_dflash_vat_l1_rejects_trainable_teacher_inputs_without_kd(trainable_input):
+    torch.manual_seed(39)
+    model = _tiny_dflash(l1_loss_alpha=0.5, vat_kd_weight=0.0)
+    last_hidden = torch.randn(1, 32, 32)
+    lm_head = torch.randn(64, 32)
+    if trainable_input == "hidden":
+        last_hidden.requires_grad_(True)
+    else:
+        lm_head.requires_grad_(True)
+    with pytest.raises(ValueError, match="frozen"):
+        model(
+            input_ids=torch.randint(0, 64, (1, 32)),
+            hidden_states_list=[torch.randn(1, 32, 32) for _ in range(2)],
+            loss_mask=torch.ones(1, 32),
+            lm_head_weight=lm_head,
+            last_hidden_states=last_hidden,
+        )
+
+
 def test_dflash_vat_rejects_missing_target_hidden_configuration_and_invalid_knobs():
     draft = _tiny_dflash().draft_model
     with pytest.raises(ValueError, match="accept_mode"):
@@ -939,6 +959,52 @@ def test_vat_checkpoint_resume_identity_tracks_objective_and_vat_fields(tmp_path
         _validate_exact_resume_topology(args, metadata)
 
 
+def test_checkpoint_preserves_objective_spelling_and_resumes_case_insensitively(
+    tmp_path,
+):
+    from pathlib import Path
+
+    from aspec.config.train_config import load_config
+    from aspec.planning import compile_execution_plan
+    from aspec.training.checkpoint import (
+        _logical_training_topology,
+        _validate_exact_resume_topology,
+    )
+
+    root = Path(__file__).parents[2]
+    config_path = root / "configs/recipes/qwen3_8b_dflash.yaml"
+    target = _fake_qwen_target(tmp_path)
+    overrides = [
+        f"model.target_model_path={target}",
+        "training.dflash_loss_objective=DPACE",
+    ]
+    config = load_config(config_path=str(config_path), cli_args=overrides)
+    args = compile_execution_plan(config, config_path=str(config_path)).to_runtime_args()
+    topology = _logical_training_topology(args, args.world_size)
+    assert topology["training_objective"]["loss_objective"] == "DPACE"
+    metadata = {"world_size": args.world_size, "training_topology": topology}
+    _validate_exact_resume_topology(args, metadata)
+
+    args.dflash_loss_objective = "dpace"
+    _validate_exact_resume_topology(args, metadata)
+
+    saved_lowercase = {
+        **topology,
+        "training_objective": {
+            **topology["training_objective"],
+            "loss_objective": "dpace",
+        },
+    }
+    args.dflash_loss_objective = "DPACE"
+    _validate_exact_resume_topology(
+        args, {"world_size": args.world_size, "training_topology": saved_lowercase}
+    )
+
+    args.dflash_loss_objective = "decay"
+    with pytest.raises(RuntimeError, match="loss_objective"):
+        _validate_exact_resume_topology(args, metadata)
+
+
 def test_dspark_decay_checkpoint_topology_omits_legacy_unknown_objective(tmp_path):
     from pathlib import Path
 
@@ -1154,7 +1220,7 @@ def test_vat_export_excludes_accept_head_and_rejects_unexpected_tensors(
         )
 
 
-def test_doctor_checks_vat_last_hidden_feature_config(tmp_path):
+def test_doctor_checks_vat_last_hidden_feature_config(tmp_path, monkeypatch):
     from aspec.commands.doctor import check_vat_feature_config
 
     def result():
@@ -1169,6 +1235,31 @@ def test_doctor_checks_vat_last_hidden_feature_config(tmp_path):
     )
     out = result()
     check_vat_feature_config(out, disabled)
+    assert not out["checks"][0]["ok"]
+    assert any("store_last_hidden_states" in error for error in out["errors"])
+
+    quoted_disabled = tmp_path / "quoted_disabled.yaml"
+    quoted_disabled.write_text(
+        "training:\n"
+        "  dspark_loss_objective: vat\n"
+        "inference:\n"
+        "  store_last_hidden_states: \"false\"\n"
+    )
+    out = result()
+    check_vat_feature_config(out, quoted_disabled)
+    assert not out["checks"][0]["ok"]
+    assert any("store_last_hidden_states" in error for error in out["errors"])
+
+    monkeypatch.setenv("ASPEC_DOCTOR_STORE_LAST_HIDDEN", "false")
+    interpolated_disabled = tmp_path / "interpolated_disabled.yaml"
+    interpolated_disabled.write_text(
+        "training:\n"
+        "  dspark_loss_objective: vat\n"
+        "inference:\n"
+        "  store_last_hidden_states: ${oc.env:ASPEC_DOCTOR_STORE_LAST_HIDDEN}\n"
+    )
+    out = result()
+    check_vat_feature_config(out, interpolated_disabled)
     assert not out["checks"][0]["ok"]
     assert any("store_last_hidden_states" in error for error in out["errors"])
 

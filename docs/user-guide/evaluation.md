@@ -56,9 +56,12 @@ effective post-norm `last_hidden_states` from `inference.store_last_hidden_state
 no MTP conditioning or indexer warmup. `store_last_hidden_states` records target features:
 providers such as vLLM store pre-norm states, and the trainer applies the verifier norm before
 computing the loss. DSpark VAT replaces analytic confidence supervision with
-greedy per-position match BCE through the first rejected position, so it requires
-`dspark_confidence_head_alpha=0` and treats the confidence head as a greedy-match predictor
-rather than an analytical distribution-overlap rate. Conflicting KD/L1 weights, missing target
+greedy per-position match BCE through the first rejected position when
+acceptance-head supervision is enabled (`vat_accept_head_weight > 0`), so it requires
+`dspark_confidence_head_alpha=0`; in that mode it treats the confidence head as a
+greedy-match predictor rather than an analytical distribution-overlap rate. When
+`vat_accept_head_weight=0`, VAT freezes the confidence head and does not train it as
+that predictor. Conflicting KD/L1 weights, missing target
 features or unsupported execution modes fail closed during configuration/Plan validation.
 
 VAT reports `train/vat/kd_loss`, `train/vat/accept_loss`, `train/vat/self_cov_loss` and
