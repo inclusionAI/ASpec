@@ -103,7 +103,7 @@ training:
 and `T**2` scales finite, and values above `1e4` can round O(1) logit differences below
 FP32 softmax resolution and erase the KL gradient. `chunk_size` bounds per-chunk VAT KD
 teacher-projection/loss rows and DSpark teacher-cache reuse rather than loss mathematics;
-lower it for smaller GPU memory or larger vocabularies.
+lower it for smaller GPU memory or larger vocabularies. It is part of VAT exact-resume identity.
 
 VAT requires `inference.store_last_hidden_states=true`, the greedy accept mode, non-packing CP1
 execution and no MTP conditioning or indexer warmup. DSpark VAT also requires

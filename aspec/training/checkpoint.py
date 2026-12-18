@@ -66,6 +66,7 @@ def _vat_topology_values(args: Any, family: str) -> dict[str, Any]:
         "accept_head_weight": float(getattr(args, "vat_accept_head_weight", 1.0)),
         "self_cov_weight": float(getattr(args, "vat_self_cov_weight", 0.0)),
         "self_cov_floor": float(getattr(args, "vat_self_cov_floor", 1.0e-6)),
+        "chunk_size": int(getattr(args, "vat_chunk_size", 1024)),
         "accept_mode": str(getattr(args, "vat_accept_mode", "greedy")).lower(),
         "gamma": (
             None

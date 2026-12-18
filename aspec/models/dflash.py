@@ -52,6 +52,7 @@ from aspec.models.ops.anchors import (
 from aspec.models.ops.flex_attention import compile_friendly_create_block_mask
 from aspec.models.ops.vat import (
     VATObjective,
+    chunked_kl_from_logits,
     chunked_target_nll,
     chunked_teacher_kl_and_match,
     vat_self_coverage,
@@ -679,7 +680,8 @@ class DFlashModel(nn.Module):
         input_ids: torch.Tensor,
         anchor_positions: torch.Tensor,
         objective_weight_mask: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_target_logits: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         """Per-token objective and the logits used for reporting.
 
         Base DFlash applies ``ce_loss_alpha * CE + l1_loss_alpha * L1``.
@@ -692,6 +694,7 @@ class DFlashModel(nn.Module):
         ce_per_token = self._ce_per_token(flat_logits, flat_targets)
 
         loss_per_token = self.ce_loss_alpha * ce_per_token
+        target_logits = None
         if self.uses_target_distribution:
             if last_hidden_states is None:
                 raise ValueError(
@@ -711,6 +714,8 @@ class DFlashModel(nn.Module):
             draft_probs = torch.softmax(flat_logits.float(), dim=-1)
             l1_per_token = (draft_probs - target_probs).abs().sum(dim=-1)
             loss_per_token = loss_per_token + self.l1_loss_alpha * l1_per_token
+        if return_target_logits:
+            return loss_per_token, ce_per_token, logits, target_logits
         return loss_per_token, ce_per_token, logits
 
     def _align_target_hidden_states(
@@ -1452,19 +1457,28 @@ class DFlashModel(nn.Module):
         binary_eval_mask = weight_mask.view(-1)
 
         # 9. Per-token objective, algorithm-specific logits and reporting values.
-        loss_per_token, loss_per_token_by_position, logits = self._training_loss(
-            logits=logits,
-            draft_hidden=draft_hidden,
-            target_ids=target_ids,
-            last_hidden_states=last_hidden_states,
-            lm_head_weight=lm_head_weight,
-            safe_label_indices=safe_label_indices,
-            packed_context_positions=packed_context_positions,
-            sequence_length=seq_len,
-            input_ids=input_ids,
-            anchor_positions=anchor_positions,
-            objective_weight_mask=weight_mask,
-        )
+        training_loss_args = {
+            "logits": logits,
+            "draft_hidden": draft_hidden,
+            "target_ids": target_ids,
+            "last_hidden_states": last_hidden_states,
+            "lm_head_weight": lm_head_weight,
+            "safe_label_indices": safe_label_indices,
+            "packed_context_positions": packed_context_positions,
+            "sequence_length": seq_len,
+            "input_ids": input_ids,
+            "anchor_positions": anchor_positions,
+            "objective_weight_mask": weight_mask,
+        }
+        vat_target_logits = None
+        if self.loss_objective == "vat" and self.uses_target_distribution:
+            loss_per_token, loss_per_token_by_position, logits, vat_target_logits = (
+                self._training_loss(**training_loss_args, return_target_logits=True)
+            )
+        else:
+            loss_per_token, loss_per_token_by_position, logits = self._training_loss(
+                **training_loss_args
+            )
         loss_per_token_by_position = loss_per_token_by_position.view(
             bsz, n_blocks, self.block_size
         )
@@ -1485,29 +1499,51 @@ class DFlashModel(nn.Module):
                 & valid_label_mask
                 & (original_loss_mask_gathered > 0.5)
             )
-            tgt_idx = (safe_label_indices - 1).clamp(min=0)
-            aligned_hidden = self._align_target_hidden_states(
-                last_hidden_states,
-                tgt_idx,
-                global_sequence_length=seq_len,
-                packed_context_positions=packed_context_positions,
-            )
-            active_rows = (weight_mask.reshape(-1) > 0).nonzero(as_tuple=False).flatten()
-            kl_rows, match_rows = chunked_teacher_kl_and_match(
-                flat_logits,
-                aligned_hidden.reshape(-1, aligned_hidden.size(-1)),
-                lm_head_weight,
-                temperature=self.vat_kd_temperature,
-                chunk_rows=self.vat_chunk_size,
-                active=active_rows,
-                compute_kl=self.vat_kd_weight > 0,
-            )
-            match = match_rows.view(bsz, n_blocks, self.block_size)
+            visible_prefix = self.vat_objective.visibility(visible)
+            active_rows = (visible_prefix.reshape(-1) > 0).nonzero(as_tuple=False).flatten()
+            if vat_target_logits is not None:
+                match = (flat_logits.argmax(-1) == vat_target_logits.argmax(-1)).view(
+                    bsz, n_blocks, self.block_size
+                )
+                if self.vat_kd_weight > 0:
+                    kl_rows = chunked_kl_from_logits(
+                        flat_logits,
+                        vat_target_logits,
+                        temperature=self.vat_kd_temperature,
+                        chunk_rows=self.vat_chunk_size,
+                        active=active_rows,
+                    )
+                else:
+                    kl_rows = flat_logits.new_zeros(
+                        flat_logits.shape[0], dtype=torch.float32
+                    )
+            else:
+                aligned_hidden = self._align_target_hidden_states(
+                    last_hidden_states,
+                    (safe_label_indices - 1).clamp(min=0),
+                    global_sequence_length=seq_len,
+                    packed_context_positions=packed_context_positions,
+                )
+                kl_rows, match_rows = chunked_teacher_kl_and_match(
+                    flat_logits,
+                    aligned_hidden.reshape(-1, aligned_hidden.size(-1)),
+                    lm_head_weight,
+                    temperature=self.vat_kd_temperature,
+                    chunk_rows=self.vat_chunk_size,
+                    active=active_rows,
+                    compute_kl=self.vat_kd_weight > 0,
+                )
+                match = match_rows.view(bsz, n_blocks, self.block_size)
             accepted, vis_prefix = self.vat_objective.accepted(match, visible)
             vat_weights = self.vat_objective.weights(
                 accepted, dtype=weight_mask.dtype
             )
-            objective_weights = weight_mask * vat_weights
+            objective_weights = (
+                weight_mask * vis_prefix.to(weight_mask.dtype) * vat_weights
+            )
+            binary_eval_mask = binary_eval_mask * vis_prefix.reshape(-1).to(
+                binary_eval_mask.dtype
+            )
         elif (
             self.loss_objective == "decay"
             and self.loss_decay_gamma is not None

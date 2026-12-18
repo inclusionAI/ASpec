@@ -310,7 +310,7 @@ def _validate_vat_plan_config(
         raise PlanCompileError("VAT does not support CSA/QSA/DSA indexer warmup")
     if raw.get("mtp_conditioning"):
         raise PlanCompileError("VAT does not support MTP conditioning")
-    if not _select(config, "inference.store_last_hidden_states", False):
+    if not _select(config, "inference.store_last_hidden_states", True):
         label = "DFlash" if family == "dflash" else "DSpark"
         raise PlanCompileError(
             f"{label} VAT requires inference.store_last_hidden_states=true"

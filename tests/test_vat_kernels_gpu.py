@@ -707,3 +707,44 @@ def test_vat_multi_step_training_stays_finite_on_gpu():
         assert any(
             p.grad is not None and p.grad.abs().sum() > 0 for p in expected_heads
         )
+
+
+def test_dflash_vat_accept_head_checkpoint_roundtrip_gpu(tmp_path):
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.filesystem import FileSystemWriter
+
+    from aspec.models.dflash import DFlashModel
+    from aspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
+    from aspec.training.checkpoint import ModelState
+
+    def build():
+        config = DFlashConfig(
+            hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+            num_attention_heads=2, num_key_value_heads=1, vocab_size=257,
+            rms_norm_eps=1e-6, max_position_embeddings=64, rope_theta=10000.0,
+            num_target_layers=1, target_hidden_size=32,
+            target_num_hidden_layers=4, mask_token_id=256,
+        )
+        draft = DFlashDraftModel(config).cuda().bfloat16()
+        draft.freeze_embedding()
+        return DFlashModel(
+            draft, block_size=4, num_anchors=2, attention_backend="sdpa",
+            loss_objective="vat", loss_decay_gamma=2.0, l1_loss_alpha=0.0,
+            vat_kd_weight=1.0, vat_kd_temperature=2.0, vat_chunk_size=32,
+        ).cuda().bfloat16()
+
+    torch.manual_seed(149)
+    source = build()
+    checkpoint_dir = tmp_path / "dflash_vat"
+    dcp.save(
+        {"model_state": ModelState(source)},
+        storage_writer=FileSystemWriter(checkpoint_dir, per_thread_copy_ahead=0),
+    )
+    restored = build()
+    dcp.load(
+        {"model_state": ModelState(restored)},
+        checkpoint_id=str(checkpoint_dir),
+    )
+    assert restored.vat_accept_head is not None
+    for name, expected in source.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[name], expected, rtol=0, atol=0)

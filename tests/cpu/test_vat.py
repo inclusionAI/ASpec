@@ -184,6 +184,62 @@ def test_dflash_vat_requires_target_hidden_and_trains_with_gradients():
     assert terms[1] >= 0
 
 
+def test_dflash_vat_visibility_prefix_masks_loss_after_supervision_gap(monkeypatch):
+    torch.manual_seed(31)
+    model = _tiny_dflash(loss_decay_gamma=2.0)
+    captured = {}
+    original = model._extra_training_loss
+
+    def capture(**kwargs):
+        captured["weights"] = kwargs["objective_weights"].detach().clone()
+        return original(**kwargs)
+
+    monkeypatch.setattr(model, "_extra_training_loss", capture)
+    input_ids = torch.randint(0, 64, (1, 32))
+    loss_mask = torch.ones(1, 32)
+    loss_mask[0, 12] = 0
+    model(
+        input_ids=input_ids,
+        hidden_states_list=[torch.randn(1, 32, 32) for _ in range(2)],
+        loss_mask=loss_mask,
+        lm_head_weight=torch.randn(64, 32),
+        last_hidden_states=torch.randn(1, 32, 32),
+        injected_anchors=torch.tensor([[2, 10, 18, 26]]),
+        injected_keep_mask=torch.ones(1, 4, dtype=torch.bool),
+    )
+    weights = captured["weights"]
+    assert weights[0, 1, 1].item() > 0
+    assert weights[0, 1, 2].item() == 0
+    assert weights[0, 1, 3].item() == 0
+
+
+@pytest.mark.parametrize("kd_weight", [0.0, 1.0])
+def test_dflash_vat_l1_reuses_teacher_logits(monkeypatch, kd_weight):
+    import aspec.models.dflash as dflash_module
+
+    def fail_if_reprojected(*args, **kwargs):
+        raise AssertionError("DFlash VAT L1 must reuse its teacher logits")
+
+    monkeypatch.setattr(
+        dflash_module, "chunked_teacher_kl_and_match", fail_if_reprojected
+    )
+    torch.manual_seed(37)
+    model = _tiny_dflash(l1_loss_alpha=0.5, vat_kd_weight=kd_weight)
+    loss, accuracy, *_rest, components, terms = model(
+        input_ids=torch.randint(0, 64, (1, 32)),
+        hidden_states_list=[torch.randn(1, 32, 32) for _ in range(2)],
+        loss_mask=torch.ones(1, 32),
+        lm_head_weight=torch.randn(64, 32),
+        last_hidden_states=torch.randn(1, 32, 32),
+    )
+    assert torch.isfinite(loss)
+    assert torch.isfinite(accuracy)
+    assert "vat/kd_loss" in components
+    assert terms[1] >= 0
+    loss.backward()
+    assert torch.isfinite(model.vat_accept_head.weight.grad).all()
+
+
 def test_dflash_vat_rejects_missing_target_hidden_configuration_and_invalid_knobs():
     draft = _tiny_dflash().draft_model
     with pytest.raises(ValueError, match="accept_mode"):
@@ -849,6 +905,7 @@ def test_vat_checkpoint_resume_identity_tracks_objective_and_vat_fields(tmp_path
     assert topology["training_objective"]["loss_objective"] == "vat"
     assert topology["training_objective"]["vat"]["gamma"] == 7.0
     assert topology["training_objective"]["vat"]["kd_weight"] == 1.0
+    assert topology["training_objective"]["vat"]["chunk_size"] == args.vat_chunk_size
     metadata = {"world_size": world_size, "training_topology": topology}
     _validate_exact_resume_topology(args, metadata)
 
@@ -862,6 +919,20 @@ def test_vat_checkpoint_resume_identity_tracks_objective_and_vat_fields(tmp_path
     with pytest.raises(RuntimeError, match="VAT kd_weight"):
         _validate_exact_resume_topology(
             args, {"world_size": world_size, "training_topology": changed}
+        )
+    changed_chunk = {
+        **topology,
+        "training_objective": {
+            **topology["training_objective"],
+            "vat": {
+                **topology["training_objective"]["vat"],
+                "chunk_size": args.vat_chunk_size + 1,
+            },
+        },
+    }
+    with pytest.raises(RuntimeError, match="VAT chunk_size"):
+        _validate_exact_resume_topology(
+            args, {"world_size": world_size, "training_topology": changed_chunk}
         )
     args.dflash_loss_objective = "decay"
     with pytest.raises(RuntimeError, match="loss_objective"):
@@ -1111,8 +1182,9 @@ def test_doctor_checks_vat_last_hidden_feature_config(tmp_path):
     )
     out = result()
     check_vat_feature_config(out, prenorm)
-    assert not out["checks"][0]["ok"]
-    assert any("post-norm" in error for error in out["errors"])
+    assert out["checks"][0]["ok"]
+    assert not out["errors"]
+    assert "verifier_norm" in out["checks"][0]["installed"]
 
     enabled = tmp_path / "enabled.yaml"
     enabled.write_text(
@@ -1162,6 +1234,36 @@ def test_doctor_megatron_applies_vat_config_check(tmp_path, monkeypatch):
         for check in out["checks"]
     )
     assert any("store_last_hidden_states" in error for error in out["errors"])
+
+
+def test_vat_plan_uses_schema_default_for_last_hidden():
+    from omegaconf import OmegaConf
+
+    from aspec.planning import _validate_vat_plan_config
+
+    config = OmegaConf.create({
+        "training": {
+            "dflash_loss_objective": "vat",
+            "dspark_loss_objective": "decay",
+            "dflash_block_size": 4,
+            "dflash_loss_decay_gamma": 2.0,
+            "draft_context_parallel_size": 1,
+            "dflash_packing": False,
+            "vat": {
+                "kd_weight": 1.0,
+                "kd_temperature": 2.0,
+                "accept_head_weight": 1.0,
+                "self_cov_weight": 0.0,
+                "self_cov_floor": 1e-6,
+                "chunk_size": 8,
+                "accept_mode": "greedy",
+            },
+        },
+        "inference": {},
+    })
+    _validate_vat_plan_config(
+        config, "dflash", {"architectures": ["DFlashDraftModel"]}, {}
+    )
 
 
 def test_vat_rejects_mtp_conditioning_and_indexer_warmup():

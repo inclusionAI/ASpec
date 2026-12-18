@@ -85,21 +85,16 @@ def check_vat_feature_config(result, config_path):
     engine = str(inference.get("inference_engine_type", "sgl"))
     prenorm_value = inference.get("last_hidden_states_prenorm")
     prenorm = bool(engine == "vllm") if prenorm_value is None else bool(prenorm_value)
-    ok = enabled and not prenorm
+    normalization = ", trainer applies verifier_norm" if prenorm else ""
     result["checks"].append({
         "package": "target_last_hidden_state",
-        "expected": "inference.store_last_hidden_states=true (post-norm)",
-        "installed": f"store={enabled}, prenorm={prenorm}",
-        "ok": ok,
+        "expected": "inference.store_last_hidden_states=true (effective post-norm)",
+        "installed": f"store={enabled}, prenorm={prenorm}{normalization}",
+        "ok": enabled,
     })
     if not enabled:
         result["errors"].append(
             "VAT requires inference.store_last_hidden_states=true for target last_hidden_states"
-        )
-    elif prenorm:
-        result["errors"].append(
-            "VAT requires post-norm target last_hidden_states; set "
-            "inference.last_hidden_states_prenorm=false"
         )
 
 

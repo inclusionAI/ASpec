@@ -28,11 +28,6 @@ import math
 import torch
 from torch.autograd.function import once_differentiable
 
-from aspec.config.draft_algorithm import (
-    VAT_KD_TEMPERATURE_MAX,
-    VAT_KD_TEMPERATURE_MIN,
-)
-
 try:  # Triton is optional for CPU planning/tests.
     import triton
     import triton.language as tl
@@ -198,7 +193,8 @@ def use_fused_jetspec_kl(draft_logits, lm_head_weight, projected_dtype,
         and draft_logits.shape[1] == lm_head_weight.shape[0]
         and draft_logits.is_contiguous()
         and draft_logits.numel() > 0
-        and VAT_KD_TEMPERATURE_MIN <= temperature <= VAT_KD_TEMPERATURE_MAX
+        and math.isfinite(temperature)
+        and temperature > 0.0
     )
 
 
@@ -219,12 +215,8 @@ def _validate(draft_logits, target_logits, temperature):
         raise ValueError("tiled JetSpec KL requires contiguous logits")
     if target_logits.requires_grad:
         raise ValueError("tiled JetSpec KL requires frozen teacher logits")
-    if (not math.isfinite(temperature)
-            or not VAT_KD_TEMPERATURE_MIN <= temperature <= VAT_KD_TEMPERATURE_MAX):
-        raise ValueError(
-            "tiled JetSpec KL requires temperature in "
-            f"[{VAT_KD_TEMPERATURE_MIN:g}, {VAT_KD_TEMPERATURE_MAX:g}]"
-        )
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError("tiled JetSpec KL requires a positive finite temperature")
 
 
 def _forward_from_logits(draft_logits, target_logits, temperature,
