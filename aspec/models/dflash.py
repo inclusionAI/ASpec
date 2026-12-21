@@ -337,6 +337,11 @@ class DFlashModel(nn.Module):
             )
             if self.mtp_conditioning is not None:
                 raise ValueError("VAT does not support MTP conditioning; use the decay objective")
+            if self.vat_kd_weight > 0 and self.l1_loss_alpha > 0:
+                raise ValueError(
+                    "DFlash VAT KD distillation and L1 distillation are mutually "
+                    "exclusive; set dflash_l1_loss_alpha=0 or vat.kd_weight=0"
+                )
             if block_size <= self.prediction_start:
                 raise ValueError("VAT requires at least one unknown prediction slot")
             draft_config = getattr(draft_model, "config", None)
@@ -1585,20 +1590,23 @@ class DFlashModel(nn.Module):
                 vat_kd_num = (kl_rows * flat_weights).sum()
                 vat_extra_numerator = vat_extra_numerator + self.vat_kd_weight * vat_kd_num
             vat_accept_num = logits.new_zeros((), dtype=torch.float32)
+            accept_supervision = self.vat_objective.accept_supervision(vis_prefix)
+            vat_accept_den = accept_supervision.sum().to(dtype=loss_denominator.dtype)
             if self.vat_accept_head is not None and self.vat_accept_head_weight > 0:
                 accept_logits = self.vat_accept_head(
                     draft_hidden.view(bsz, n_blocks, self.block_size, -1)
                 ).squeeze(-1).float()
                 labels = self.vat_objective.dflash_labels(accepted).to(accept_logits.device)
-                supervision = self.vat_objective.accept_supervision(vis_prefix, accepted)
                 bce = F.binary_cross_entropy_with_logits(
                     accept_logits, labels, reduction="none"
                 )
-                accept_mask = objective_weights * supervision.to(objective_weights.dtype)
+                accept_mask = accept_supervision.to(accept_logits.dtype)
                 vat_accept_num = (bce * accept_mask).sum()
                 vat_extra_numerator = (
                     vat_extra_numerator
-                    + self.vat_accept_head_weight * vat_accept_num
+                    + self.vat_accept_head_weight
+                    * (vat_accept_num / vat_accept_den.clamp_min(1.0))
+                    * loss_denominator
                 )
             vat_cov_num = logits.new_zeros((), dtype=torch.float32)
             if self.vat_self_cov_weight > 0:
@@ -1626,7 +1634,7 @@ class DFlashModel(nn.Module):
             component_den = loss_denominator.detach()
             vat_terms = {
                 "vat/kd_loss": (vat_kd_num.detach(), component_den),
-                "vat/accept_loss": (vat_accept_num.detach(), component_den),
+                "vat/accept_loss": (vat_accept_num.detach(), vat_accept_den.detach()),
                 "vat/self_cov_loss": (vat_cov_num.detach(), component_den),
                 "vat/mean_accepted": (
                     mean_accepted_num.detach(), mean_accepted_den.detach()

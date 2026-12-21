@@ -107,8 +107,9 @@ lower it for smaller GPU memory or larger vocabularies. It is part of VAT exact-
 
 VAT requires `inference.store_last_hidden_states=true`, the greedy accept mode, non-packing CP1
 execution and no MTP conditioning or indexer warmup. DSpark VAT also requires
-`training.dspark_confidence_head_alpha=0` and rejects simultaneous positive KD and L1 weights.
-Illegal combinations fail during configuration loading or Plan compilation. See
+`training.dspark_confidence_head_alpha=0`. DFlash and DSpark VAT both reject simultaneous
+positive KD and L1 weights. Illegal combinations fail during configuration loading or Plan
+compilation. See
 [evaluation](evaluation.md#verification-aware-training-vat) for metric semantics.
 
 ## Plan versus Evidence

@@ -325,14 +325,20 @@ def _validate_vat_plan_config(
             )
         if not raw.get("enable_confidence_head", True):
             raise PlanCompileError("DSpark VAT requires a configured confidence head")
-        if (
-            values["kd_weight"] > 0
-            and _select(config, "training.dspark_l1_loss_alpha") > 0
-        ):
-            raise PlanCompileError(
-                "DSpark VAT KD distillation and L1 distillation are mutually "
-                "exclusive; set dspark_l1_loss_alpha=0 or vat.kd_weight=0"
-            )
+    l1_key = (
+        "dspark_l1_loss_alpha" if family == "dspark"
+        else "dflash_l1_loss_alpha"
+    )
+    l1_default = 0.9 if family == "dspark" else 0.0
+    if (
+        values["kd_weight"] > 0
+        and _select(config, f"training.{l1_key}", l1_default) > 0
+    ):
+        label = "DSpark" if family == "dspark" else "DFlash"
+        raise PlanCompileError(
+            f"{label} VAT KD distillation and L1 distillation are mutually "
+            f"exclusive; set {l1_key}=0 or vat.kd_weight=0"
+        )
 
 
 def _source_record(config_path: str | None, cli_args: Sequence[str] | None) -> dict[str, Any]:

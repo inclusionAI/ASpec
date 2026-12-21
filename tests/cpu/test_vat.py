@@ -3,6 +3,8 @@
 
 """CPU regressions for Verification-Aware Training (VAT)."""
 
+import math
+
 import pytest
 import torch
 
@@ -95,12 +97,18 @@ def test_vat_prediction_start_offset_and_empty_blocks():
     assert weights[0, 1, 2].item() == pytest.approx(torch.exp(torch.tensor(-1 / 7.0)))
 
 
-def test_vat_accept_supervision_stops_at_first_rejected_position():
-    accepted = torch.tensor([[2, 0]])
+def test_vat_accept_supervision_covers_visible_positions_after_rejection():
     visible = torch.ones(1, 2, 4, dtype=torch.bool)
-    supervision = vat_accept_supervision(visible, accepted, prediction_start=0)
-    assert supervision[0, 0].tolist() == [True, True, True, False]
-    assert supervision[0, 1].tolist() == [True, False, False, False]
+    visible[0, 1, 2] = False
+    vis_prefix = vat_visible_prefix(visible, prediction_start=0)
+    supervision = vat_accept_supervision(vis_prefix, prediction_start=0)
+    assert supervision[0, 0].tolist() == [True, True, True, True]
+    assert supervision[0, 1].tolist() == [True, True, False, False]
+
+    accepted = torch.tensor([[2, 0]])
+    labels = vat_dflash_accept_labels(accepted, block_size=4, prediction_start=0)
+    assert labels[0, 0].tolist() == [1.0, 1.0, 0.0, 0.0]
+    assert labels[0, 1].tolist() == [0.0, 0.0, 0.0, 0.0]
 
 
 def test_vat_accept_outputs_preserve_single_block_rank():
@@ -108,7 +116,7 @@ def test_vat_accept_outputs_preserve_single_block_rank():
     visible = torch.ones(3, dtype=torch.bool)
     accepted = vat_accepted_lengths(match, vat_visible_prefix(visible, 0), 0)
     assert accepted.shape == torch.Size([])
-    supervision = vat_accept_supervision(visible, accepted, 0)
+    supervision = vat_accept_supervision(visible, 0)
     labels = vat_dflash_accept_labels(accepted, block_size=3, prediction_start=0)
     assert supervision.shape == torch.Size([3])
     assert labels.shape == torch.Size([3])
@@ -213,8 +221,12 @@ def test_dflash_vat_visibility_prefix_masks_loss_after_supervision_gap(monkeypat
     assert weights[0, 1, 3].item() == 0
 
 
-@pytest.mark.parametrize("kd_weight", [0.0, 1.0])
-def test_dflash_vat_l1_reuses_teacher_logits(monkeypatch, kd_weight):
+def test_dflash_vat_l1_rejects_simultaneous_positive_kd():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _tiny_dflash(l1_loss_alpha=0.5, vat_kd_weight=1.0)
+
+
+def test_dflash_vat_l1_reuses_teacher_logits(monkeypatch):
     import aspec.models.dflash as dflash_module
 
     def fail_if_reprojected(*args, **kwargs):
@@ -224,7 +236,7 @@ def test_dflash_vat_l1_reuses_teacher_logits(monkeypatch, kd_weight):
         dflash_module, "chunked_teacher_kl_and_match", fail_if_reprojected
     )
     torch.manual_seed(37)
-    model = _tiny_dflash(l1_loss_alpha=0.5, vat_kd_weight=kd_weight)
+    model = _tiny_dflash(l1_loss_alpha=0.5, vat_kd_weight=0.0)
     loss, accuracy, *_rest, components, terms = model(
         input_ids=torch.randint(0, 64, (1, 32)),
         hidden_states_list=[torch.randn(1, 32, 32) for _ in range(2)],
@@ -258,6 +270,40 @@ def test_dflash_vat_l1_rejects_trainable_teacher_inputs_without_kd(trainable_inp
             lm_head_weight=lm_head,
             last_hidden_states=last_hidden,
         )
+
+
+def test_dflash_vat_accept_loss_is_mean_bce_over_all_visible_positions():
+    class ZeroHead(torch.nn.Module):
+        def forward(self, hidden):
+            return hidden.new_zeros(hidden.shape[:-1])
+
+    torch.manual_seed(41)
+    model = _tiny_dflash(
+        loss_decay_gamma=2.0,
+        ce_loss_alpha=0.0,
+        l1_loss_alpha=0.0,
+        vat_kd_weight=0.0,
+        vat_accept_head_weight=1.0,
+    )
+    model.vat_accept_head = ZeroHead()
+    anchors = torch.tensor([[2, 10, 18, 26]])
+    keep = torch.ones(1, 4, dtype=torch.bool)
+    loss, accuracy, *_rest, components, terms = model(
+        input_ids=torch.randint(0, 64, (1, 32)),
+        hidden_states_list=[torch.randn(1, 32, 32) for _ in range(2)],
+        loss_mask=torch.ones(1, 32),
+        lm_head_weight=torch.randn(64, 32),
+        last_hidden_states=torch.randn(1, 32, 32),
+        injected_anchors=anchors,
+        injected_keep_mask=keep,
+    )
+    expected_count = 4 * (model.block_size - model.prediction_start)
+    expected_bce = math.log(2.0)
+    accept_num, accept_den = components["vat/accept_loss"]
+    assert accept_den.item() == expected_count
+    torch.testing.assert_close(accept_num, accept_den * expected_bce, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(loss, terms[0] / terms[1], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(loss, torch.tensor(expected_bce), rtol=1e-5, atol=1e-6)
 
 
 def test_dflash_vat_rejects_missing_target_hidden_configuration_and_invalid_knobs():
@@ -614,6 +660,41 @@ def test_dspark_vat_forward_metrics_and_gradients(l1_alpha, expect_observations)
     )
 
 
+def test_dspark_vat_accept_loss_is_mean_bce_over_all_visible_positions():
+    class ZeroHead(torch.nn.Module):
+        def forward(self, hidden):
+            return hidden.new_zeros(hidden.shape[:-1])
+
+    torch.manual_seed(43)
+    model = _tiny_dspark(
+        ce_loss_alpha=0.0,
+        l1_loss_alpha=0.0,
+        vat_kd_weight=0.0,
+        vat_accept_head_weight=1.0,
+    )
+    model.draft_model.confidence_head = ZeroHead()
+    generator = torch.Generator().manual_seed(91)
+    batch = {
+        "input_ids": torch.randint(0, 23, (1, 29), generator=generator),
+        "hidden_states_list": [],
+        "loss_mask": torch.ones(1, 29),
+        "lm_head_weight": torch.randn(23, 8, generator=generator) * 0.1,
+        "last_hidden_states": torch.randn(1, 29, 8, generator=generator),
+    }
+    anchors = torch.tensor([[2, 7, 13, 18, 22, 999]])
+    keep = torch.tensor([[True, True, True, True, True, False]])
+    loss, *_rest, components, terms = model(
+        **batch, injected_anchors=anchors, injected_keep_mask=keep
+    )
+    expected_count = 5 * model.block_size
+    expected_bce = math.log(2.0)
+    accept_num, accept_den = components["vat/accept_loss"]
+    assert accept_den.item() == expected_count
+    torch.testing.assert_close(accept_num, accept_den * expected_bce, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(loss, terms[0] / terms[1], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(loss, torch.tensor(expected_bce), rtol=1e-5, atol=1e-6)
+
+
 def test_dspark_vat_zero_accept_weight_does_not_update_confidence_head():
     torch.manual_seed(11)
     model = _tiny_dspark(vat_accept_head_weight=0.0)
@@ -681,6 +762,38 @@ def test_dspark_vat_teacher_cache_respects_vat_chunk_size():
         assert model.loss_head_cached_context_tokens_observed == expected_context
         assert model.loss_head_cached_teacher_blocks_observed == expected_blocks
         assert model.loss_head_cached_draft_blocks_observed == expected_blocks
+
+
+def test_dspark_vat_l1_teacher_cache_ignores_kd_chunk_cap():
+    seq_len = 12
+    anchors = torch.tensor([[1, 3, 5, 7]])
+    keep = torch.ones(1, 4, dtype=torch.bool)
+    torch.manual_seed(11)
+    model = _tiny_dspark(
+        num_anchors=2, l1_loss_alpha=0.1, vat_kd_weight=0.0,
+        vat_chunk_size=7,
+    )
+    model.draft_model.hidden = torch.nn.Parameter(
+        torch.randn(1, anchors.shape[1] * model.block_size, 8) * 0.1
+    )
+    model._draft_backbone = lambda *args, _model=model, **kwargs: (
+        _model.draft_model.hidden, anchors, keep, anchors.shape[1]
+    )
+    generator = torch.Generator().manual_seed(91)
+    batch = {
+        "input_ids": torch.randint(0, 23, (1, seq_len), generator=generator),
+        "hidden_states_list": [],
+        "loss_mask": torch.ones(1, seq_len),
+        "lm_head_weight": torch.randn(23, 8, generator=generator) * 0.1,
+        "last_hidden_states": torch.randn(1, seq_len, 8, generator=generator),
+    }
+    loss, *_rest = model(
+        **batch, injected_anchors=anchors, injected_keep_mask=keep
+    )
+    assert torch.isfinite(loss)
+    assert model.loss_head_cached_context_tokens_observed == seq_len
+    assert model.loss_head_cached_teacher_blocks_observed == 4
+    assert model.loss_head_cached_draft_blocks_observed == 4
 
 
 @pytest.mark.parametrize("vat_kd_weight,expect_kl", [(1.0, True), (0.0, False)])
@@ -893,6 +1006,20 @@ def test_vat_plan_metadata_and_fail_closed_matrix(tmp_path):
                 cli_args=common + dflash_vat + ["training.dflash_block_size=1"],
             )
             compile_execution_plan(cfg, config_path=str(dflash_config))
+        with pytest.raises((PlanCompileError, ValueError), match="mutually exclusive"):
+            cfg = load_config(
+                config_path=str(dflash_config),
+                cli_args=common + dflash_vat + ["training.dflash_l1_loss_alpha=0.5"],
+            )
+            compile_execution_plan(cfg, config_path=str(dflash_config))
+        cfg = load_config(
+            config_path=str(dflash_config),
+            cli_args=common + dflash_vat + [
+                "training.dflash_l1_loss_alpha=0.5",
+                "training.vat.kd_weight=0",
+            ],
+        )
+        compile_execution_plan(cfg, config_path=str(dflash_config))
         cfg = load_config(config_path=str(dflash_config), cli_args=common + dflash_vat)
         cfg.training.dflash_loss_decay_gamma = float("nan")
         with pytest.raises((PlanCompileError, ValueError), match="gamma"):

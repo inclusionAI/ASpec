@@ -20,7 +20,7 @@ For non-VAT DSpark, **total loss** is `ce_alpha × CE + l1_alpha × L1 + confide
 (default coefficients: 0.1, 0.9, 1.0). L1 matches Draft/Target probability distributions;
 confidence BCE trains the confidence head against analytical acceptance probabilities.
 For VAT DSpark, `confidence_head_alpha` must be zero and the acceptance term is
-`vat_accept_head_weight × greedy acceptance BCE`; optional KD and self-coverage terms use
+`vat_accept_head_weight × greedy prefix-survival BCE`; optional KD and self-coverage terms use
 `vat_kd_weight` and `vat_self_cov_weight`, so zero `confidence_head_alpha` does not disable
 VAT acceptance supervision. CE is one component of total loss; `avg_loss` does not include the other components.
 The L1 term is the raw distance, not half the distance used in the acceptance formula below.
@@ -55,13 +55,14 @@ weights, chunk size and greedy-only acceptance mode. Phase 1 requires CP1, non-p
 effective post-norm `last_hidden_states` from `inference.store_last_hidden_states=true`, and
 no MTP conditioning or indexer warmup. `store_last_hidden_states` records target features:
 providers such as vLLM store pre-norm states, and the trainer applies the verifier norm before
-computing the loss. DSpark VAT replaces analytic confidence supervision with
-greedy per-position match BCE through the first rejected position when
-acceptance-head supervision is enabled (`vat_accept_head_weight > 0`), so it requires
-`dspark_confidence_head_alpha=0`; in that mode it treats the confidence head as a
-greedy-match predictor rather than an analytical distribution-overlap rate. When
-`vat_accept_head_weight=0`, VAT freezes the confidence head and does not train it as
-that predictor. Conflicting KD/L1 weights, missing target
+computing the loss. DSpark VAT replaces analytic confidence supervision with the VAT verification-head
+loss when acceptance-head supervision is enabled (`vat_accept_head_weight > 0`), so it
+requires `dspark_confidence_head_alpha=0`; in that mode it treats the confidence head as
+a greedy prefix-survival predictor rather than an analytical distribution-overlap rate.
+The verification-head BCE is averaged over all visible prediction positions, with label
+1 on the accepted prefix and 0 at and after the first rejection, independent of the VAT
+position-decay weights. When `vat_accept_head_weight=0`, VAT freezes the confidence
+head and does not train it as that predictor. Conflicting KD/L1 weights, missing target
 features or unsupported execution modes fail closed during configuration/Plan validation.
 
 VAT reports `train/vat/kd_loss`, `train/vat/accept_loss`, `train/vat/self_cov_loss` and

@@ -128,20 +128,24 @@ def vat_position_weights(
 
 def vat_accept_supervision(
     visible_prefix: torch.Tensor,
-    accepted: torch.Tensor,
     prediction_start: int = 0,
 ) -> torch.Tensor:
-    """Positions supervised by the acceptance head: visible and ``j <= accepted``."""
+    """Visible prediction positions supervised by the verification head.
+
+    VAT averages the verification-head BCE over all K prediction positions,
+    including positions at and after the first rejection whose labels are 0.
+    """
+    if visible_prefix.ndim < 1:
+        raise ValueError("VAT visibility mask must have at least one dimension")
     block_size = visible_prefix.shape[-1]
+    if isinstance(prediction_start, bool) or not isinstance(prediction_start, int):
+        raise ValueError("VAT prediction_start must be an integer")
     if not 0 <= prediction_start <= block_size:
         raise ValueError(
             f"VAT prediction_start={prediction_start} is outside [0, {block_size}]"
         )
     positions = torch.arange(block_size, device=visible_prefix.device)
-    relative = positions - prediction_start
-    in_active = relative >= 0
-    within = relative <= accepted.to(visible_prefix.device).unsqueeze(-1)
-    return visible_prefix.bool() & in_active & within
+    return visible_prefix.bool() & (positions >= prediction_start)
 
 
 def vat_dflash_accept_labels(
@@ -150,7 +154,7 @@ def vat_dflash_accept_labels(
     block_size: int,
     prediction_start: int = 0,
 ) -> torch.Tensor:
-    """DFlash acceptance labels ``1{j < accepted}`` relative to prediction_start."""
+    """VAT prefix-survival labels ``1{j < accepted}`` relative to prediction_start."""
     positions = torch.arange(block_size, device=accepted.device)
     relative = (positions - prediction_start).clamp_min(0)
     return (relative < accepted.unsqueeze(-1)).float()
@@ -225,10 +229,10 @@ class VATObjective:
         )
 
     def accept_supervision(
-        self, visible_prefix: torch.Tensor, accepted: torch.Tensor
+        self, visible_prefix: torch.Tensor
     ) -> torch.Tensor:
         return vat_accept_supervision(
-            visible_prefix, accepted, self.prediction_start
+            visible_prefix, self.prediction_start
         )
 
     def dflash_labels(self, accepted: torch.Tensor) -> torch.Tensor:
@@ -238,8 +242,12 @@ class VATObjective:
             prediction_start=self.prediction_start,
         )
 
-    def dspark_labels(self, match: torch.Tensor) -> torch.Tensor:
-        return match.float()
+    def dspark_labels(self, accepted: torch.Tensor) -> torch.Tensor:
+        return vat_dflash_accept_labels(
+            accepted,
+            block_size=self.block_size,
+            prediction_start=self.prediction_start,
+        )
 
 
 def _vat_projection_dtype(hidden: torch.Tensor, weight: torch.Tensor) -> torch.dtype:
@@ -737,11 +745,13 @@ class _ChunkedTargetNLL(torch.autograd.Function):
             # The floor clamp is locally constant below the floor.
             active_floor = (token_log_prob > ctx.log_floor).float()
             probs = log_probs.exp()
-            one_hot = F.one_hot(chunk_targets, num_classes=logits.shape[1]).float()
             scale = grad_nll.index_select(0, row_ids).float() * active_floor
+            rows = torch.arange(probs.shape[0], device=probs.device)
+            probs[rows, chunk_targets] -= 1.0
+            probs.mul_(scale.unsqueeze(-1))
             gradient.index_put_(
                 (row_ids,),
-                ((probs - one_hot) * scale.unsqueeze(-1)).to(gradient.dtype),
+                probs.to(gradient.dtype),
             )
         return gradient, None, None, None, None
 

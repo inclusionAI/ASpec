@@ -476,12 +476,16 @@ class DSparkModel(DFlashModel):
         regular_chunks = _cached_projection_chunks(
             counts, cache_tokens, self.block_size, copies=2, limit=chunk_limit,
         ) if largest_chunk is not None else set()
+        # Only the chunked KD/accept-only teacher path needs the chunk bound.
+        # The VAT L1 path uses indexed tiled L1 and falls back to an unbounded
+        # F.linear projection if these caches are disabled.
+        vat_chunked_teacher = vat_mode and self.l1_loss_alpha <= 0
         use_context = (
             largest_chunk is not None and self._reuse_context_teacher_projection
             and self.draft_context_parallel_size == 1
             and last_hidden_states.shape[1] == seq_len
             and seq_len <= cache_tokens
-            and (not vat_mode or bsz * seq_len <= self.vat_chunk_size)
+            and (not vat_chunked_teacher or bsz * seq_len <= self.vat_chunk_size)
             and seq_len < 2 * (sum(counts) - counts[largest_chunk]) * self.block_size
         )
         # Choose which projections to retain, never change execution order or
@@ -511,11 +515,11 @@ class DSparkModel(DFlashModel):
                 and self.draft_context_parallel_size == 1
                 and last_hidden_states.shape[1] == seq_len
                 and bsz * seq_len <= context_budget
-                and (not vat_mode or bsz * seq_len <= self.vat_chunk_size)
+                and (not vat_chunked_teacher or bsz * seq_len <= self.vat_chunk_size)
                 and seq_len < sum(counts) * self.block_size
             )
         cached_chunks = context_chunks if use_context else regular_chunks
-        if vat_mode:
+        if vat_chunked_teacher:
             cached_chunks = {
                 index for index in cached_chunks
                 if bsz * counts[index] * self.block_size <= self.vat_chunk_size
@@ -550,6 +554,7 @@ class DSparkModel(DFlashModel):
                         hidden_4d.new_zeros((), dtype=torch.float32),
                         eval_mask.new_zeros((eval_mask.shape[0], stop - start,
                                              self.block_size)),
+                        hidden_4d.new_zeros((), dtype=torch.float32),
                         hidden_4d.new_zeros((), dtype=torch.float32),
                         hidden_4d.new_zeros((), dtype=torch.float32),
                     ))
@@ -639,12 +644,14 @@ class DSparkModel(DFlashModel):
             cov_total = sum(term[7] for term in head_terms)
             mean_acc_num = sum(term[10] for term in head_terms)
             mean_acc_den = sum(term[11] for term in head_terms)
+            conf_den_total = sum(term[12] for term in head_terms)
+            accept_mean = conf_num / conf_den_total.clamp_min(1.0)
             loss_numerator = (
                 self.ce_loss_alpha * ce_num
                 + self.l1_loss_alpha * distance_num
-                + self.vat_accept_head_weight * conf_num
                 + self.vat_kd_weight * kd_total
                 + self.vat_self_cov_weight * cov_total
+                + self.vat_accept_head_weight * accept_mean * local_den
             )
         else:
             loss_numerator = (
@@ -681,9 +688,13 @@ class DSparkModel(DFlashModel):
             **dsa_components,
         }
         if vat_mode:
+            accept_component_den = conf_den_total.detach()
+            loss_components["confidence_loss"] = (
+                conf_num.detach(), accept_component_den,
+            )
             loss_components.update({
                 "vat/kd_loss": (kd_total.detach(), component_denominator),
-                "vat/accept_loss": (conf_num.detach(), component_denominator),
+                "vat/accept_loss": (conf_num.detach(), accept_component_den),
                 "vat/self_cov_loss": (cov_total.detach(), component_denominator),
                 "vat/mean_accepted": (
                     mean_acc_num.detach(), mean_acc_den.detach()
@@ -1078,7 +1089,10 @@ class DSparkModel(DFlashModel):
             kd_num = (kl_rows * flat_weights).sum()
 
         conf_num = logits.new_zeros((), dtype=torch.float32)
+        conf_den = logits.new_zeros((), dtype=torch.float32)
         if self.draft_model.confidence_head is not None:
+            accept_supervision = self.vat_objective.accept_supervision(vis_prefix)
+            conf_den = accept_supervision.sum().to(dtype=logits.dtype)
             conf_grad_enabled = self.vat_accept_head_weight > 0
             with torch.set_grad_enabled(
                 torch.is_grad_enabled() and conf_grad_enabled
@@ -1093,13 +1107,13 @@ class DSparkModel(DFlashModel):
                 else:
                     conf_features = hidden
                 prediction = self.draft_model.confidence_head(conf_features).float()
-                labels = match.float()
-                supervision = self.vat_objective.accept_supervision(vis_prefix, accepted)
-                accept_mask = objective_weights * supervision.to(objective_weights.dtype)
+                labels = self.vat_objective.dspark_labels(accepted)
                 conf_bce = F.binary_cross_entropy_with_logits(
                     prediction, labels, reduction="none"
                 )
-                conf_num = (conf_bce * accept_mask).sum()
+                conf_num = (
+                    conf_bce * accept_supervision.to(conf_bce.dtype)
+                ).sum()
 
         cov_num = logits.new_zeros((), dtype=torch.float32)
         if self.vat_self_cov_weight > 0:
@@ -1142,5 +1156,5 @@ class DSparkModel(DFlashModel):
             ce_num, l1_num, conf_num, position_loss, position_correct,
             acceptance_totals, kd_num, cov_num, total_weight,
             objective_weights.detach(), mean_accepted_num.detach(),
-            mean_accepted_den.detach(),
+            mean_accepted_den.detach(), conf_den.detach(),
         )
