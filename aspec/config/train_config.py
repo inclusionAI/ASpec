@@ -29,6 +29,7 @@ from typing import Any, Optional
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from aspec.config.draft_algorithm import validate_vat_kd_temperature
 from aspec.config.draft_execution import (
     is_direct_cp_backend,
     resolve_draft_execution_capability,
@@ -136,6 +137,20 @@ class ModelConfig:
 
 
 @dataclass
+class VatConfig:
+    """Verification-Aware Training knobs shared by DFlash/DSpark."""
+
+    # None resolves to the family default (DFlash 1.0, DSpark 0.0).
+    kd_weight: Optional[float] = None
+    kd_temperature: float = 2.0
+    accept_head_weight: float = 1.0
+    self_cov_weight: float = 0.0
+    self_cov_floor: float = 1.0e-6
+    chunk_size: int = 1024  # Rows per VAT KD projection/loss chunk and cache-reuse bound; lower for tighter memory.
+    accept_mode: str = "greedy"
+
+
+@dataclass
 class TrainingConfig:
     attention_backend: str = "sdpa"
     # Attention backend and context parallelism are independent execution
@@ -237,11 +252,12 @@ class TrainingConfig:
     dflash_block_size: int = 16
     dflash_dpace_alpha: float = 0.5
     dflash_loss_decay_gamma: float = 7.0
-    dflash_loss_objective: str = "decay"  # "decay" or "dpace"
+    dflash_loss_objective: str = "decay"  # "decay", "dpace" or "vat"
     dflash_ce_loss_alpha: float = 1.0
     dflash_l1_loss_alpha: float = 0.0
     dflash_num_anchors: int = 512
     dflash_num_target_layers: int = 5
+    vat: VatConfig = field(default_factory=VatConfig)
     # Domino mixes corrected and backbone-only CE as
     # (1 - lambda_base) * corrected + lambda_base * backbone.
     domino_lambda_base: float = 0.3
@@ -277,6 +293,7 @@ class TrainingConfig:
     dspark_num_anchors: int = 512
     dspark_num_target_layers: int = 5
     dspark_loss_decay_gamma: float = 4.0
+    dspark_loss_objective: str = "decay"  # "decay" or "vat"
     dspark_ce_loss_alpha: float = 0.1
     dspark_l1_loss_alpha: float = 0.9
     # Independent sampling transforms for the DSpark L1 distributions.
@@ -726,6 +743,65 @@ def _validate_training_batch_config(config: DictConfig) -> None:
         raise ValueError("source_work_budget must be positive when configured")
 
 
+def _validate_vat_config(config: DictConfig) -> None:
+    """Validate VAT knobs before any backend or model initialization."""
+    dflash_objective = str(config.training.dflash_loss_objective).lower()
+    if dflash_objective not in {"decay", "dpace", "vat"}:
+        raise ValueError(
+            "training.dflash_loss_objective must be one of decay, dpace or vat; "
+            f"got {config.training.dflash_loss_objective!r}"
+        )
+    dspark_objective = str(config.training.dspark_loss_objective).lower()
+    if dspark_objective not in {"decay", "vat"}:
+        raise ValueError(
+            "training.dspark_loss_objective must be one of decay or vat; "
+            f"got {config.training.dspark_loss_objective!r}"
+        )
+    vat = config.training.vat
+    if str(vat.accept_mode).lower() != "greedy":
+        raise ValueError("training.vat.accept_mode must be 'greedy'")
+    for name in ("kd_temperature", "accept_head_weight", "self_cov_weight",
+                 "self_cov_floor"):
+        value = getattr(vat, name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"training.vat.{name} must be numeric")
+        if not math.isfinite(value):
+            raise ValueError(f"training.vat.{name} must be finite")
+    if vat.kd_weight is not None:
+        if isinstance(vat.kd_weight, bool) or not isinstance(vat.kd_weight, (int, float)):
+            raise ValueError("training.vat.kd_weight must be numeric or null")
+        if not math.isfinite(vat.kd_weight) or vat.kd_weight < 0:
+            raise ValueError("training.vat.kd_weight must be finite and non-negative")
+    if vat.kd_temperature <= 0:
+        raise ValueError("training.vat.kd_temperature must be finite and positive")
+    validate_vat_kd_temperature(
+        vat.kd_temperature, label="training.vat.kd_temperature"
+    )
+    if vat.accept_head_weight < 0:
+        raise ValueError("training.vat.accept_head_weight must be non-negative")
+    if vat.self_cov_weight < 0:
+        raise ValueError("training.vat.self_cov_weight must be non-negative")
+    if not 0.0 < vat.self_cov_floor <= 1.0:
+        raise ValueError("training.vat.self_cov_floor must be in (0, 1]")
+    if isinstance(vat.chunk_size, bool) or not isinstance(vat.chunk_size, int) or vat.chunk_size < 1:
+        raise ValueError("training.vat.chunk_size must be a positive integer")
+    for objective_name, gamma_name in (
+        ("dflash_loss_objective", "dflash_loss_decay_gamma"),
+        ("dspark_loss_objective", "dspark_loss_decay_gamma"),
+    ):
+        if str(getattr(config.training, objective_name)).lower() != "vat":
+            continue
+        gamma = getattr(config.training, gamma_name)
+        if gamma is not None and (
+            isinstance(gamma, bool)
+            or not isinstance(gamma, (int, float))
+            or not math.isfinite(float(gamma))
+        ):
+            raise ValueError(
+                f"training.{gamma_name} must be finite or null for VAT"
+            )
+
+
 def _validate_training_numeric_config(config: DictConfig) -> None:
     """Reject non-positive values that would otherwise fail silently or crash late.
 
@@ -1073,6 +1149,7 @@ def load_config(
     _validate_vllm_config(config)
     _validate_offline_config(config)
     _validate_vocab_mapping_config(config)
+    _validate_vat_config(config)
     _validate_training_batch_config(config)
     _validate_training_numeric_config(config)
     _validate_inference_batch_config(config)
@@ -1095,6 +1172,7 @@ _PREFIXED_SECTIONS = {
     "vllm": "vllm_",
     "trtllm": "trtllm_",
     "tokenspeed": "tokenspeed_",
+    "vat": "vat_",
 }
 
 

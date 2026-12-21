@@ -64,6 +64,46 @@ def expected_versions(target=False, *, backend=None):
             for requirement in requirements}
 
 
+def check_vat_feature_config(result, config_path):
+    """Check VAT's target last-hidden feature prerequisites in a run config."""
+    from omegaconf import OmegaConf
+
+    from aspec.config.inference_config import InferenceConfig
+
+    try:
+        file_config = OmegaConf.load(str(config_path))
+        config = OmegaConf.merge(
+            OmegaConf.create({"inference": OmegaConf.structured(InferenceConfig)}),
+            file_config,
+        )
+    except Exception as exc:
+        result["errors"].append(f"config: {exc}")
+        return
+    training = config.get("training") or {}
+    objectives = {
+        str(training.get(key, "decay")).lower()
+        for key in ("dflash_loss_objective", "dspark_loss_objective")
+    }
+    if "vat" not in objectives:
+        return
+    inference = config.inference
+    enabled = bool(inference.store_last_hidden_states)
+    engine = str(inference.inference_engine_type)
+    prenorm_value = inference.last_hidden_states_prenorm
+    prenorm = bool(engine == "vllm") if prenorm_value is None else bool(prenorm_value)
+    normalization = ", trainer applies verifier_norm" if prenorm else ""
+    result["checks"].append({
+        "package": "target_last_hidden_state",
+        "expected": "inference.store_last_hidden_states=true (effective post-norm)",
+        "installed": f"store={enabled}, prenorm={prenorm}{normalization}",
+        "ok": enabled,
+    })
+    if not enabled:
+        result["errors"].append(
+            "VAT requires inference.store_last_hidden_states=true for target last_hidden_states"
+        )
+
+
 def _inspect_megatron_environment(*, gpu, target):
     result = {"python": sys.executable, "prefix": sys.prefix, "platform": platform.platform(),
               "gpu_requested": gpu, "target_requested": target, "backend": "megatron",
@@ -113,7 +153,7 @@ def _inspect_megatron_environment(*, gpu, target):
     return result
 
 
-def inspect_environment(*, gpu=False, target=False, backend=None):
+def inspect_environment(*, gpu=False, target=False, backend=None, config_path=None):
     if backend is None:
         marker = Path(sys.prefix) / ".aspec-backend"
         if marker.is_file() and marker.read_text().strip() == "megatron":
@@ -125,7 +165,11 @@ def inspect_environment(*, gpu=False, target=False, backend=None):
             except importlib.metadata.PackageNotFoundError:
                 pass
     if backend == "megatron":
-        return _inspect_megatron_environment(gpu=gpu, target=target)
+        result = _inspect_megatron_environment(gpu=gpu, target=target)
+        if config_path is not None:
+            check_vat_feature_config(result, config_path)
+            result["ok"] = not result["errors"]
+        return result
     result = {"python": sys.executable, "prefix": sys.prefix, "platform": platform.platform(),
               "gpu_requested": gpu, "target_requested": target, "checks": [], "errors": []}
     result["dependencies"] = check_dependency_metadata()
@@ -192,6 +236,8 @@ def inspect_environment(*, gpu=False, target=False, backend=None):
                               "bf16_matmul": True, "mooncake_native_import": TransferEngine is not None}
         except Exception as exc:
             result["errors"].append(f"GPU/native-library check failed: {exc}; see docs/user-guide/troubleshooting.md")
+    if config_path is not None:
+        check_vat_feature_config(result, config_path)
     result["ok"] = not result["errors"]
     return result
 
@@ -201,9 +247,13 @@ def main():
     parser.add_argument("--gpu", action="store_true", help="Also allocate a small CUDA tensor and import Mooncake")
     parser.add_argument("--target", action="store_true", help="Also require SGLang and its training patch")
     parser.add_argument("--backend", choices=("sglang", "megatron"), default=None)
+    parser.add_argument("--config", type=Path, help="Optional run config to check VAT target features")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    result = inspect_environment(gpu=args.gpu, target=args.target, backend=args.backend)
+    result = inspect_environment(
+        gpu=args.gpu, target=args.target, backend=args.backend,
+        config_path=args.config,
+    )
     if args.json:
         print(json.dumps(result, indent=2))
     else:

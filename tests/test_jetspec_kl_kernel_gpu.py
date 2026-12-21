@@ -246,6 +246,9 @@ def test_use_fused_jetspec_kl_guards():
     assert not use_fused_jetspec_kl(draft.float(), weight, torch.float32, 1.0)
     assert not use_fused_jetspec_kl(draft.t(), weight, torch.bfloat16, 1.0)
     assert not use_fused_jetspec_kl(draft, weight, torch.bfloat16, 0.0)
+    assert use_fused_jetspec_kl(draft, weight, torch.bfloat16, 1e-5)
+    assert use_fused_jetspec_kl(draft, weight, torch.bfloat16, 1e5)
+    tiled_forward_kl_from_logits(draft, draft.detach().clone(), 1e5)
 
 
 def test_chunked_kl_fused_guards_fail_closed():

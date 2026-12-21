@@ -16,10 +16,13 @@ Eval does not advance training RNG or commit training work.
 best assets in addition to the configured latest checkpoints. Do not assume the latest is best.
 
 `eval/avg_loss` monitors **cross-entropy loss (CE)** against reference tokens.
-For DSpark, **total loss** is `ce_alpha × CE + l1_alpha × L1 + confidence_alpha × confidence BCE`
+For non-VAT DSpark, **total loss** is `ce_alpha × CE + l1_alpha × L1 + confidence_alpha × confidence BCE`
 (default coefficients: 0.1, 0.9, 1.0). L1 matches Draft/Target probability distributions;
 confidence BCE trains the confidence head against analytical acceptance probabilities.
-CE is one component of total loss; `avg_loss` does not include the other two components.
+For VAT DSpark, `confidence_head_alpha` must be zero and the acceptance term is
+`vat_accept_head_weight × greedy prefix-survival BCE`; optional KD and self-coverage terms use
+`vat_kd_weight` and `vat_self_cov_weight`, so zero `confidence_head_alpha` does not disable
+VAT acceptance supervision. CE is one component of total loss; `avg_loss` does not include the other components.
 The L1 term is the raw distance, not half the distance used in the acceptance formula below.
 `eval/simulated_acc_len` measures proxy **extra Draft tokens**, not real verifier acceptance.
 Different auxiliary objectives are not directly sortable by one loss number.
@@ -40,6 +43,37 @@ contexts. Use real decoding below to measure generation behavior.
 `acc_i` measures hard-label prediction accuracy. `simulated_acc_len` multiplies average
 position accuracies to estimate extra Draft tokens; it excludes the Target token and differs
 from `tau_probabilistic`, which pools per-block probability products.
+
+## Verification-Aware Training (VAT)
+
+`training.dflash_loss_objective=vat` and `training.dspark_loss_objective=vat` select an
+optional objective that reconstructs each block's greedy accepted prefix from
+Draft/Target top-1 matches and uses `exp(-max(j - accepted, 0) / gamma)` position weights
+for positive `gamma`; zero or negative `gamma` uses uniform position weights.
+`gamma` reuses the family decay gamma, and `training.vat.*` configures the KD temperature,
+weights, chunk size and greedy-only acceptance mode. Phase 1 requires CP1, non-packing,
+effective post-norm `last_hidden_states` from `inference.store_last_hidden_states=true`, and
+no MTP conditioning or indexer warmup. `store_last_hidden_states` records target features:
+providers such as vLLM store pre-norm states, and the trainer applies the verifier norm before
+computing the loss. DSpark VAT replaces analytic confidence supervision with the VAT verification-head
+loss when acceptance-head supervision is enabled (`vat_accept_head_weight > 0`), so it
+requires `dspark_confidence_head_alpha=0`; in that mode it treats the confidence head as
+a greedy prefix-survival predictor rather than an analytical distribution-overlap rate.
+The verification-head BCE is averaged over all visible prediction positions, with label
+1 on the accepted prefix and 0 at and after the first rejection, independent of the VAT
+position-decay weights. When `vat_accept_head_weight=0`, VAT freezes the confidence
+head and does not train it as that predictor. Conflicting KD/L1 weights, missing target
+features or unsupported execution modes fail closed during configuration/Plan validation.
+
+VAT reports `train/vat/kd_loss`, `train/vat/accept_loss`, `train/vat/self_cov_loss` and
+`train/vat/mean_accepted` (with matching eval/ components). `mean_accepted` is a training-time
+greedy proxy on reference blocks, not measured decode acceptance and not interchangeable with
+`eval/simulated_acc_len` or `tau_probabilistic`. DSpark probability-overlap observations
+(`accept_rate@*` and `tau_probabilistic`) are reported from L1 and are omitted when VAT skips
+L1. Judge quality with held-out CE and
+`aspec evaluate` τ_decode rather than comparing a VAT total loss directly to a decay loss.
+DFlash's training-time acceptance head is excluded from serving exports and listed as
+train-only in `export_manifest.json`.
 
 ## Export
 

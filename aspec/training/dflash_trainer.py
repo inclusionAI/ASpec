@@ -52,6 +52,7 @@ class DFlashTrainer(Trainer):
     _draft_config_class = DFlashConfig
     _anchor_slot_offset = 1
     _extra_loss_component_keys: list[str] = []
+    _default_vat_kd_weight = 1.0
 
     def _build_draft_model(self, config):
         """Instantiate the draft network. Overridden by subclasses."""
@@ -77,6 +78,13 @@ class DFlashTrainer(Trainer):
             draft_context_parallel_size=getattr(
                 self.args, "draft_context_parallel_size", 1
             ),
+            vat_kd_weight=getattr(self, "vat_kd_weight", self._default_vat_kd_weight),
+            vat_kd_temperature=getattr(self, "vat_kd_temperature", 2.0),
+            vat_accept_head_weight=getattr(self, "vat_accept_head_weight", 1.0),
+            vat_self_cov_weight=getattr(self, "vat_self_cov_weight", 0.0),
+            vat_self_cov_floor=getattr(self, "vat_self_cov_floor", 1.0e-6),
+            vat_chunk_size=getattr(self, "vat_chunk_size", 1024),
+            vat_accept_mode=getattr(self, "vat_accept_mode", "greedy"),
         )
 
     def __init__(self, args: Namespace):
@@ -85,11 +93,39 @@ class DFlashTrainer(Trainer):
         self.num_target_layers = getattr(args, "dflash_num_target_layers", 5)
         self.block_size = getattr(args, "dflash_block_size", 16)
         self.num_anchors = getattr(args, "dflash_num_anchors", 512)
-        self.loss_objective = getattr(args, "dflash_loss_objective", "decay")
+        self.loss_objective = str(
+            getattr(args, "dflash_loss_objective", "decay")
+        ).lower()
         self.dpace_alpha = getattr(args, "dflash_dpace_alpha", 0.5)
         self.loss_decay_gamma = getattr(args, "dflash_loss_decay_gamma", 7.0)
         self.ce_loss_alpha = getattr(args, "dflash_ce_loss_alpha", 1.0)
         self.l1_loss_alpha = getattr(args, "dflash_l1_loss_alpha", 0.0)
+        configured_vat_kd = getattr(args, "vat_kd_weight", None)
+        self.vat_kd_weight = (
+            self._default_vat_kd_weight
+            if configured_vat_kd is None
+            else float(configured_vat_kd)
+        )
+        self.vat_kd_temperature = float(getattr(args, "vat_kd_temperature", 2.0))
+        self.vat_accept_head_weight = float(
+            getattr(args, "vat_accept_head_weight", 1.0)
+        )
+        self.vat_self_cov_weight = float(getattr(args, "vat_self_cov_weight", 0.0))
+        self.vat_self_cov_floor = float(
+            getattr(args, "vat_self_cov_floor", 1.0e-6)
+        )
+        self.vat_chunk_size = int(getattr(args, "vat_chunk_size", 1024))
+        self.vat_accept_mode = str(getattr(args, "vat_accept_mode", "greedy"))
+        if self.loss_objective == "vat":
+            self._extra_loss_component_keys = [
+                *self._extra_loss_component_keys,
+                *[
+                    key for key in (
+                        "vat/kd_loss", "vat/accept_loss",
+                        "vat/self_cov_loss", "vat/mean_accepted",
+                    ) if key not in self._extra_loss_component_keys
+                ],
+            ]
         self._last_hs_prenorm = getattr(args, "last_hidden_states_prenorm", False)
         self.verifier_norm: Optional[torch.nn.Module] = None
         self._mtp_binding_validated = False
@@ -226,8 +262,13 @@ class DFlashTrainer(Trainer):
         decay_style = getattr(self.args, "lr_decay_style", "cosine")
         warmup_ratio = getattr(self.args, "warmup_ratio", 0.1)
 
+        optimizer_model = (
+            self.dflash
+            if getattr(self.dflash, "vat_accept_head", None) is not None
+            else self.draft_model
+        )
         self.optimizer = self._optimizer_class(
-            self.draft_model,
+            optimizer_model,
             lr=self.args.learning_rate,
             weight_decay=getattr(self.args, "weight_decay", 0.0),
             max_grad_norm=self.args.max_grad_norm,

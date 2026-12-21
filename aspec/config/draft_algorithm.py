@@ -14,8 +14,29 @@
 
 """Algorithm identity for the currently registered Draft architectures."""
 
+import math
 from collections.abc import Mapping
 from enum import StrEnum
+
+VAT_KD_TEMPERATURE_MIN = 1e-6
+# Above this, O(1) logit differences divided by T fall below FP32 softmax
+# resolution and the KL*T^2 signal/gradient can round to zero.
+VAT_KD_TEMPERATURE_MAX = 1e4
+
+
+def validate_vat_kd_temperature(temperature, *, label: str = "VAT kd_temperature") -> float:
+    """Reject temperatures whose FP32 KL/gradient scale can overflow or vanish."""
+    if (
+        isinstance(temperature, bool)
+        or not isinstance(temperature, (int, float))
+        or not math.isfinite(float(temperature))
+        or not VAT_KD_TEMPERATURE_MIN <= float(temperature) <= VAT_KD_TEMPERATURE_MAX
+    ):
+        raise ValueError(
+            f"{label} must be finite and in "
+            f"[{VAT_KD_TEMPERATURE_MIN:g}, {VAT_KD_TEMPERATURE_MAX:g}]"
+        )
+    return float(temperature)
 
 
 class DSparkLossRecipe(StrEnum):

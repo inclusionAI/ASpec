@@ -81,6 +81,37 @@ seconds for first-use FP8 kernel compilation. Producer failures still interrupt 
 cold-start budget does not suppress backend errors. Backend `init_timeout` separately bounds parallel
 actor/model initialization.
 
+### Verification-Aware Training (VAT)
+
+DFlash and DSpark accept `training.dflash_loss_objective=vat` or
+`training.dspark_loss_objective=vat` with shared `training.vat` knobs:
+
+```yaml
+training:
+  dflash_loss_objective: vat   # DFlash; dspark_loss_objective: vat for DSpark
+  vat:
+    kd_weight: null            # null resolves to DFlash 1.0 or DSpark 0.0
+    kd_temperature: 2.0
+    accept_head_weight: 1.0
+    self_cov_weight: 0.0
+    self_cov_floor: 1.0e-6
+    chunk_size: 1024
+    accept_mode: greedy
+```
+
+`kd_temperature` must be finite and in `[1e-6, 1e4]`: lower values keep the FP32 `1/T`
+and `T**2` scales finite, and values above `1e4` can round O(1) logit differences below
+FP32 softmax resolution and erase the KL gradient. `chunk_size` bounds per-chunk VAT KD
+teacher-projection/loss rows and DSpark teacher-cache reuse rather than loss mathematics;
+lower it for smaller GPU memory or larger vocabularies. It is part of VAT exact-resume identity.
+
+VAT requires `inference.store_last_hidden_states=true`, the greedy accept mode, non-packing CP1
+execution and no MTP conditioning or indexer warmup. DSpark VAT also requires
+`training.dspark_confidence_head_alpha=0`. DFlash and DSpark VAT both reject simultaneous
+positive KD and L1 weights. Illegal combinations fail during configuration loading or Plan
+compilation. See
+[evaluation](evaluation.md#verification-aware-training-vat) for metric semantics.
+
 ## Plan versus Evidence
 
 Plan describes requested/resolved execution. Evidence records actual capabilities, fallback/omission,

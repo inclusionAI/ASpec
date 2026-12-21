@@ -501,7 +501,25 @@ def convert_checkpoint(
     draft_vocab_size = int(raw_config.get("draft_vocab_size") or vocab_size)
 
     config = AutoDraftModelConfig.from_file(str(config_path))
-    state_dict = _extract_model_weights(_load_fsdp_state_dict(model_dir))
+    full_state = _load_fsdp_state_dict(model_dir)
+    train_only_keys = sorted(
+        key for key in full_state if "vat_accept_head." in key
+    )
+    objective = training_contract.get("objective") or {}
+    if str(objective.get("loss_objective", "decay")).lower() == "vat":
+        unexpected = sorted(
+            key
+            for key, value in full_state.items()
+            if isinstance(value, torch.Tensor)
+            and "draft_model." not in key
+            and "vat_accept_head." not in key
+        )
+        if unexpected:
+            raise RuntimeError(
+                "VAT export found undeclared non-serving checkpoint tensors: "
+                f"{unexpected}"
+            )
+    state_dict = _extract_model_weights(full_state)
     vocabulary = None
     if draft_vocab_size != vocab_size:
         from aspec.models.vocab import validate_vocab_mapping, vocab_mapping_manifest
@@ -588,6 +606,11 @@ def convert_checkpoint(
         "draft_structure": _draft_structure_manifest(raw_config),
         "vocabulary": vocabulary,
     }
+    if train_only_keys:
+        manifest["train_only_tensors"] = {
+            "excluded": train_only_keys,
+            "reason": "VAT training-time acceptance head is not a serving parameter",
+        }
     if eagle4_asset is not None:
         manifest["eagle4"] = eagle4_asset
     if raw_config.get("mtp_conditioning"):
