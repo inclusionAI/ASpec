@@ -4,7 +4,7 @@ megatron-core==0.20.0
 transformer-engine[pytorch,core_cu13]==2.20.2
 torch==2.13.0
 torchvision==0.28.0
-transformers==5.12.1
+transformers==5.25.0
 cuda-toolkit[cccl,nvcc]==13.0.3.0
 apache-tvm-ffi==0.1.11
 # Native prefill kernels for the feature-only HybridModel.

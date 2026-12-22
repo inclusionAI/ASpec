@@ -11,5 +11,5 @@ pytest>=8,<9
 PyYAML>=6,<7
 ray==2.59.0
 safetensors>=0.6,<1
-transformers==5.12.1
+transformers==5.25.0
 wandb>=0.19.10
