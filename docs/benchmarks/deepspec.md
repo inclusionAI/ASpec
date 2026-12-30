@@ -1,8 +1,8 @@
 # DeepSpec DSpark comparison
 
-Qwen3-8B DSpark training with context parallelism disabled (CP1). Measurements dated
-**2026-10-26** cover two boundaries: one-GPU Draft training with resident Target features, and
-DeepSpec's native eight-GPU offline cache-and-train workflow.
+The **2026-10-26** study compares Qwen3-8B DSpark training with context parallelism
+disabled (CP1). It covers single-GPU Draft training with resident Target features
+and DeepSpec's native eight-GPU offline cache-and-train workflow.
 
 ASpec's measured resident Draft input throughput is **9.24× at 4K** and **3.79× at 128K**
 that of DeepSpec. DeepSpec also completed one native cache-first pass over each full corpus;
@@ -118,7 +118,7 @@ Learning rate is `6e-4`, with native 4% warmup and cosine decay.
 Native logging interval 10, four loader workers and
 prefetching are retained. Preparation local batches are 16 / 1 for 4K / 128K.
 
-The cache resides on a shared filesystem. DeepSpec uses PyTorch 2.9.1/CUDA 12.8 and native
+DeepSpec stores the cache on a shared filesystem and uses PyTorch 2.9.1/CUDA 12.8 with native
 HF Target execution with BF16 SDPA. The ASpec resident control uses its CUDA 13 stack with
 process-local CUDA compatibility libraries. Filesystem, OS page and compiler caches are not
 forcibly flushed.

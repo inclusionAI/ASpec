@@ -19,9 +19,8 @@ when combined with the cuDNN backend.
 
 ## Verification record
 
-The measurements used
-Torch 2.13.0/CUDA 13, FA4 4.0.0b34 and cuDNN Frontend 1.31.0. Native attention checks covered
-packed GQA forward, LSE, Q/K/V backward and representative CP1/2/4 degrees against the unsharded
+The measurements used PyTorch 2.13.0/CUDA 13, FA4 4.0.0b34 and cuDNN Frontend 1.31.0.
+Native attention checks compared packed GQA forward, LSE and Q/K/V backward at CP1/2/4 with the unsharded
 mathematical reference. Sixteen-step packed GQA and materialized-MLA training completed at CP1/2/4
 with equal replicas. Relative to CP1, maximum loss-trajectory relative differences were 0.0992%
 (CP2) and 0.0819% (CP4) for GQA, and 0.0696% (CP2) and 0.0869% (CP4) for MLA. DFlash2 causal and

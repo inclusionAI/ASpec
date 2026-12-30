@@ -31,7 +31,7 @@ training budget. Every logical DP replica retains its original documents and sup
 The THD runs retain the same packed rows. They use the fixed optimizer-window observation
 adapter to preserve this work; this is not an online packed-scheduler throughput or recovery test.
 
-The recorded environment is Python 3.12, PyTorch 2.13.0+cu130, SGLang 0.5.21,
+The runs used Python 3.12, PyTorch 2.13.0+cu130, SGLang 0.5.21,
 FA4 4.0.0b34, CUTLASS DSL 4.7.1, Quack 0.6.5, Triton 3.7.1, cuDNN 9.20.0.48 and
 cuDNN Frontend 1.31.0. ASpec BSHD / CP1 uses `645a215` with acceptance observations;
 THD / CP1 and both CP2 runs use `f9d5d06`. Training uses the native cuDNN execution path.

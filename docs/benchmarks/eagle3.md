@@ -1,4 +1,4 @@
-# EAGLE3 frozen-Target reuse 
+# EAGLE3 frozen-Target reuse
 
 ## Scope
 
@@ -21,8 +21,8 @@ Timing uses CUDA events after gradient zeroing through optimizer completion; ini
 warmup and subsequent host-side metric collection are excluded. Cached Target projection is
 included inside each measured step, not precomputed outside the timer.
 
-The reference is TorchSpec revision `a4e5c1085bfc5990ddcae6cf5832bb26380b38d3`; the
-comparisons below use ASpec `a4b27f1`. Each software cohort records its own runtime and
+The comparison uses TorchSpec revision `a4e5c1085bfc5990ddcae6cf5832bb26380b38d3`
+and ASpec `a4b27f1`. Each software cohort records its own runtime and
 numerical qualification. Performance measurements execute compiled loss functions; eager-loss
 unit tests check loss math and do not reproduce this compiled backward path.
 
@@ -42,11 +42,10 @@ fail-closed controls on the full-vocabulary padded path:
 The public Qwen3-8B EAGLE3 recipe enables both. Pruned-vocabulary and FA4/THD paths retain `lazy`
 Target materialization and loss checkpointing; invalid combinations fail Plan compilation.
 
-
 ## Train-core results
 
-Measured with PyTorch 2.12.1+cu130, CUDA 13.0, Transformers 5.12.1 and Triton
-3.7.1 on one GPU. Native CPU thread settings are retained. This component
+The single-GPU runs used PyTorch 2.12.1+cu130, CUDA 13.0, Transformers 5.12.1
+and Triton 3.7.1 with native CPU thread settings. This component
 benchmark runtime is distinct from the project's pinned SGLang installation lane.
 ASpec control uses lazy Target materialization and loss checkpointing; optimized
 ASpec enables cached Target logits and disables loss checkpointing. Both retain
@@ -101,8 +100,9 @@ seed, and source revisions fixed. The benchmark writes raw per-step records, los
 timings, precision flags, and memory use to JSON.
 Use the same `tools/performance/bench_eagle3_train_core.py` from this repository in both checkouts;
 copy that file into the TorchSpec checkout if absent. Do not use another checkout's `PYTHONPATH`.
-Use PyTorch `2.12.1+cu130` for the current comparison; results from other PyTorch versions are not interchangeable denominators. Leave each framework's native optimizer path
-enabled and do not change the LR schedule or loss precision for numerical agreement.
+Use PyTorch `2.12.1+cu130` for this comparison. Results from other PyTorch versions are
+not interchangeable denominators. Leave each framework's native optimizer path enabled
+and do not change the LR schedule or loss precision for numerical agreement.
 
 ```bash
 python -m tools.performance.bench_eagle3_train_core \

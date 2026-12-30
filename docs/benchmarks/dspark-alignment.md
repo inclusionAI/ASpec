@@ -32,14 +32,14 @@ The held-out split uses stable hashes of saved prompt IDs, with no train/validat
 question overlap. Validation scores cover 760 documents after dropping the three-document
 DP4 tail. All three use the same saved responses, tokenization and conversation boundaries.
 
-ASpec retains cuDNN attention, fused Q/K preparation, Quack RMSNorm, tiled L1 and Hopper fused
+ASpec retains cuDNN attention, fused Q/K preparation, Quack RMSNorm, tiled L1 and fused
 clipping. TorchSpec uses native FlexAttention, gradient normalization and AdamW,
 with separate FP32 clipping at the same norm limit. The training objective and precision
 settings match across all three.
 ASpec BSHD uses `645a215` with acceptance observations; THD uses
 `f9d5d06`. TorchSpec is frozen at
 `a4e5c1085bfc5990ddcae6cf5832bb26380b38d3`.
-The recorded environment is Python 3.12, PyTorch 2.13.0+cu130, SGLang 0.5.21,
+The runs used Python 3.12, PyTorch 2.13.0+cu130, SGLang 0.5.21,
 FA4 4.0.0b34, CUTLASS DSL 4.7.1, Quack 0.6.5, Triton 3.7.1, cuDNN 9.20.0.48
 and cuDNN Frontend 1.31.0.
 

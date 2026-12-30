@@ -24,8 +24,8 @@ quality-equivalence claim.
 
 The 4K corpus uses approximately 60K existing Target-generated answers. Long
 inputs use 4,096 frozen LongCite conversations with native tokenizers. Every
-original document has an independent 512-anchor cap. AngelSpec 27B/256K
-has no complete result.
+original document has an independent 512-anchor cap. The AngelSpec 27B/256K
+run did not complete.
 
 ## Read the metrics
 

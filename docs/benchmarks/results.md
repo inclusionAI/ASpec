@@ -186,10 +186,9 @@ Git revisions for those exports remain `null`; the AngelSpec revision above iden
 base. The fingerprints cover the captured modules, while dependencies and workload settings are
 reported separately.
 
-Online runs use eight GPUs and resident controls use one. The 9B study uses
-two nodes independently. Hardware metadata differed between reporting tools on both nodes.
-Baselines and ASpec 4K use one node; ASpec 256K uses the other. Each online run
-remains within a single node.
+The 9B study used two nodes independently. The baselines and ASpec 4K ran on
+one node, and ASpec 256K ran on the other. Hardware metadata differed between
+reporting tools on both nodes.
 
 Normal NVLink and capacity-correct source/ready/destination/host buffers are
 enabled where supported. No CPU, tile, kernel or learning-rate sweep is used to

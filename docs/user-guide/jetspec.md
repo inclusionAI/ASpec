@@ -123,8 +123,9 @@ aspec evaluate --target /path/to/Qwen3-8B \
 
 The evaluator reports measured acceptance length (including Target tokens), checks
 greedy equality against Target-only decoding and verifies repeat stability. A
-16-prompt, 32-new-token, two-repeat check on one GPU loaded the asset and produced stable greedy output; the bounded run is a
-decode integration check, not throughput or convergence evidence.
+single-GPU check loaded the asset and produced stable greedy output across two
+repeats with 16 prompts and 32 new tokens. This check covers decode integration
+only. It does not measure throughput or convergence.
 
 ### Native proposal component
 

@@ -7,7 +7,7 @@ the published checkpoint through ASpec preserves the decode result.
 
 ## Setup
 
-- Host: one GPU, `sglang==0.5.21`, torch 2.13.0+cu130.
+- One GPU running `sglang==0.5.21` and PyTorch 2.13.0+cu130.
 - Target: `Qwen/Qwen3-8B` (`/public/models/Qwen3-8B`).
 - Data: 16 prompts from the held-out validation split.
 - Decode: greedy, 32 new tokens, two complete repeats, normal radix cache.

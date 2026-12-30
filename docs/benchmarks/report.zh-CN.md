@@ -1,6 +1,6 @@
 # ASpec 训练性能概览
 
-本页汇总 2026-10-30 在 GPU 上完成的 DSpark 最终对照。所有 headline
+本页汇总 2026-10-30 完成的 DSpark 框架对照结果。所有 headline
 统一采用 padded-document（BSHD）MBS1，即每个 Draft rank、每个 microstep 处理一篇
 原始文档；TorchSpec、SpecForge 和 AngelSpec 同样取原生 MBS1。THD 作为
 独立的布局与容量选项说明，不在每行择优混用。

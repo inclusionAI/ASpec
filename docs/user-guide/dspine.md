@@ -110,7 +110,7 @@ A fixed-anchor A/B through the real DSpine loss path (FlexAttention, refinement
 enabled, 128 anchors x 15 positions, vocab 151936, reduced hidden width 64 and
 two layers for a fast loss-path comparison) via
 `python tools/performance/bench_dspine_loss.py --out dspine_loss_bench.json`
-on the same GPU and software versions as above measured:
+on the same GPU with the same software versions measured:
 
 | Cell | Median | Peak extra |
 | --- | ---: | ---: |
